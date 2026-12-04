@@ -52,7 +52,10 @@ HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "gpt-oss-20b-sft-live-sinks-1gpu.yaml"
 SFT_SCRIPT = "scripts/training/sft.py"
 RECORDER = "scripts/benchmarks/reference/recording.py"
-TRACER = "competition/gpt_oss_sinks/traced.py"
+# This folder's helpers run as modules from the snapshot root: run as scripts, the folder would come first on their
+# path and this file, named profile.py, would stand in for the standard library's profile module that cProfile imports.
+DATA_BUILDER = "competition.gpt_oss_sinks.build_data"
+TRACER = "competition.gpt_oss_sinks.traced"
 DEFAULT_LENGTHS = (2048, 8192)
 WARMUP_STEPS = 5
 MEASURED_STEPS = 5
@@ -218,7 +221,7 @@ def download_model(config_text: str) -> None:
 def build_data(root: Path, lengths: Sequence[int], work: Path) -> dict[int, str]:
     """The kit's fixed rows per length, built in a child so this process never imports torch."""
     rows = WARMUP_STEPS + MEASURED_STEPS
-    command = [sys.executable, str(HERE / "build_data.py"), "--root", str(root), "--seq", *map(str, lengths)]
+    command = [sys.executable, "-m", DATA_BUILDER, "--root", str(root), "--seq", *map(str, lengths)]
     code, output = run_child("data", [*command, "--steps", str(rows)], work / "data.log", LAUNCH_TIMEOUT_S)
     if code != 0:
         raise SystemExit(f"the data build exited {code}")
@@ -465,6 +468,7 @@ def traced_launch(seq: int, config: Path, work: Path, run, timeout: float) -> di
     trace_dir = work / f"trace-s{seq}"
     command = [
         sys.executable,
+        "-m",
         TRACER,
         SFT_SCRIPT,
         str(config),

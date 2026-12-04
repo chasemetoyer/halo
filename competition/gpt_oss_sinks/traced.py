@@ -1,7 +1,7 @@
 """Run a stock Halo training script with its torch profiler recording kernels, CPU ops and Python stacks but no memory
 events: those and the memory-timeline export cost minutes on a 20B step and feed no number this profile reports.
 
-Usage, from the tree being profiled: ``python competition/gpt_oss_sinks/traced.py <script> <config.yaml> [args]``.
+Usage, from the tree being profiled: ``python -m competition.gpt_oss_sinks.traced <script> <config.yaml> [args]``.
 """
 
 import functools
