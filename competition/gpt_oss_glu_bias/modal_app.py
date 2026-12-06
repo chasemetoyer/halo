@@ -139,11 +139,11 @@ def gpu_tier(run: str, revision: str) -> dict:
     secrets=[hub_secret],
     timeout=FULL_MODEL_TIMEOUT_S,
 )
-def full_model_tier(run: str, revision: str) -> dict:
+def full_model_tier(run: str, revision: str, driver_args: list[str]) -> dict:
     staged = {"staged_tree": stage_tree(run, "tree.tar.gz", RUN_TREE)}
     staged["staged_base_tree"] = stage_tree(run, "base.tar.gz", BASE_TREE)
     out = f"{VOLUME_ROOT}/runs/{run}/full-model"
-    arguments = ["--base-tree", BASE_TREE, "--revision", revision]
+    arguments = ["--base-tree", BASE_TREE, "--revision", revision, *driver_args]
     # The checkpoint (about 42 GB) goes to the container's disk, clear of the Volume's file locking; the driver's
     # preflight refuses a disk without room for it.
     env = {"HF_HOME": "/tmp/hf", "HALO_DATA_ROOT": "/tmp/halo-data"}
@@ -153,7 +153,8 @@ def full_model_tier(run: str, revision: str) -> dict:
     return staged | {"lines": lines}
 
 
-# Each tier's function and the arguments it takes beyond the run and the revision.
+# Each tier's function and the fixed arguments it takes beyond the run and the revision; the full-model tier also takes
+# the A/B driver's arguments that main builds from --seq and --repeats.
 TIERS = {
     "cpu": (cpu_tier, {}),
     "cpu-targeted": (cpu_tier, {"targeted_only": True}),
@@ -183,10 +184,15 @@ def describe(step: dict) -> str:
 
 
 @app.local_entrypoint()
-def main(tiers: str = "cpu,gpu", base: str = "") -> None:
+def main(tiers: str = "cpu,gpu", base: str = "", seq: str = "", repeats: str = "") -> None:
+    """``--seq`` (comma-separated lengths) and ``--repeats`` (timed launches a side) set the full-model A/B, each the
+    driver's default when omitted; ``--repeats 0`` runs only its probe and adapter-gradient launches."""
     chosen = tiers.split(",")
     if NEEDS_BASE & set(chosen) and not base:
         raise SystemExit(f"tiers {sorted(NEEDS_BASE & set(chosen))} read the base tree: pass --base <commit>")
+    driver_args = [*(["--seq", *seq.split(",")] if seq else []), *(["--repeats", repeats] if repeats else [])]
+    if driver_args and "full-model" not in chosen:
+        raise SystemExit("--seq and --repeats set the full-model A/B: add full-model to --tiers")
     commit, tree = git("rev-parse", "HEAD"), worktree_tree()
     run = f"{datetime.datetime.now(datetime.UTC):%Y%m%dT%H%M%SZ}-{tree[:8]}"
     revision = f"candidate: commit {commit} plus the worktree, tree {tree}"
@@ -198,7 +204,8 @@ def main(tiers: str = "cpu,gpu", base: str = "") -> None:
             upload.put_file(io.BytesIO(commit_archive(base_commit)), f"/runs/{run}/base.tar.gz")
             revision += f"; base: commit {base_commit}, tree {base_tree}"
     say(f"run {run}: {revision}")
-    calls = {tier: TIERS[tier][0].spawn(run, revision, **TIERS[tier][1]) for tier in chosen}
+    options = {"full-model": {"driver_args": driver_args}}
+    calls = {tier: TIERS[tier][0].spawn(run, revision, **TIERS[tier][1], **options.get(tier, {})) for tier in chosen}
     for tier, call in calls.items():
         summary = call.get()
         for key, expected in (("staged_tree", tree), ("staged_base_tree", base_tree)):
