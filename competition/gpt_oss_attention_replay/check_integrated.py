@@ -21,7 +21,7 @@ def check(tokens):
     )
     module.sinks.copy_(torch.linspace(-1, 1, config.num_attention_heads))
     inputs = torch.randn(1, tokens, config.hidden_size, device="cuda", dtype=torch.bfloat16)
-    angle = torch.randn(1, tokens, module.head_dim, device="cuda")
+    angle = torch.randn(1, tokens, module.head_dim // 2, device="cuda")
     rotary = angle.cos().bfloat16(), angle.sin().bfloat16()
     mask = create_block_mask(lambda b, h, q, k: q >= k, 1, 1, tokens, tokens, device="cuda")
     dy = torch.randn_like(inputs)

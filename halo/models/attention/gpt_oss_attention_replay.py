@@ -31,6 +31,7 @@ class _Replay(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *gradients):
         frame = ctx.frame
+        ctx.frame = None
         frame.inputs.extend(ctx.saved_tensors)
         try:
             result = torch.autograd.grad(frame.outputs, frame.edges, gradients)
@@ -51,7 +52,9 @@ class AttentionFrame:
     def capture(self, attention, *inputs):
         pointers = {tensor.untyped_storage().data_ptr(): i for i, tensor in enumerate(inputs)}
         if len(pointers) != len(inputs):
-            raise ValueError("Replay prototype requires distinct Q/K/V storage")
+            raise ValueError(
+                "Attention replay requires distinct Q/K/V storage; disable replay for aliased projections"
+            )
 
         retained = self.retained_storages
         replay_inputs = self.inputs
@@ -89,7 +92,7 @@ class AttentionFrame:
 _active_frame = ContextVar("gpt_oss_attention_frame", default=None)
 
 
-def _install_flex_dispatch():
+def patch_flex_dispatch():
     original = hf_flex.compile_friendly_flex_attention
     if getattr(original, "_halo_attention_replay", False):
         return
@@ -107,8 +110,10 @@ def _install_flex_dispatch():
 
         if recompute:
             out, lse = frame.replay(q, k, v)
+            owner._halo_attention_replay_count += 1
         else:
             out, lse = frame.capture(attention, q, k, v)
+            owner._halo_attention_capture_count += 1
             owner._halo_attention_replay_bytes = sum(frame.retained_storages.values())
         return out, AuxOutput(lse=lse)
 
@@ -121,7 +126,10 @@ def install_full_attention_replay(attention):
     original = attention.forward
     if getattr(original, "_halo_attention_replay", False):
         return
-    _install_flex_dispatch()
+    attention._halo_attention_capture_count = 0
+    attention._halo_attention_replay_count = 0
+    attention._halo_attention_replay_bytes = 0
+    patch_flex_dispatch()
 
     @functools.wraps(original)
     def forward(hidden_states, *args, **kwargs):
@@ -155,3 +163,16 @@ def install_full_attention_replay(attention):
 
     forward._halo_attention_replay = True
     attention.forward = forward
+
+
+def attention_replay_stats(model):
+    """Read cumulative frame counts and last-capture payload per installed layer."""
+    return {
+        name: {
+            "captured": module._halo_attention_capture_count,
+            "replayed": module._halo_attention_replay_count,
+            "bytes": module._halo_attention_replay_bytes,
+        }
+        for name, module in model.named_modules()
+        if hasattr(module, "_halo_attention_capture_count")
+    }
