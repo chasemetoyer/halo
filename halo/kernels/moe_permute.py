@@ -69,7 +69,8 @@ def _weighted_unpermute_bwd_kernel(
     row = tl.program_id(0).to(tl.int64)
     token = tl.load(token_idx_ptr + row).to(tl.int64)
     weight = tl.load(weight_ptr + row).to(tl.float32)
-    eid = tl.load(expert_id_ptr + row).to(tl.int64) if HAS_BIAS and weight_grad else 0
+    # Unconditional on weight_grad (dummy table is in range): dynamic ternary fails Triton int64/int32 unification.
+    eid = tl.load(expert_id_ptr + row).to(tl.int64) if HAS_BIAS else row
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
