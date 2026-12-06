@@ -19,8 +19,12 @@ from halo.model_loading.liger.cross_entropy import (
     _TORCH_FOR_CAUSAL_LM_LOSS,
     patch_loss_utils_cross_entropy,
 )
+from tests.common.harness import gpu_test_main, record_check
 
 pytestmark = [pytest.mark.gpu]
+
+_BOUNDARY_CASES = (((1, 8, 131), 5), ((2, 16, 32769), 19), ((1, 12, 65537), None))
+_RECIPE_LENGTHS = (2048, 8192)
 
 
 def _require_cuda():
@@ -106,14 +110,7 @@ def _run_stock_and_deferred(
     return loss_ref_cpu, grad_ref_cpu, loss_cand_cpu, grad_cand_cpu, unmutated
 
 
-@pytest.mark.parametrize(
-    "shape,num_items",
-    [
-        ((1, 8, 131), 5),
-        ((2, 16, 32769), 19),
-        ((1, 12, 65537), None),
-    ],
-)
+@pytest.mark.parametrize("shape,num_items", _BOUNDARY_CASES)
 def test_bit_identical_boundary_shapes_signed_zeros_and_all_ignored(shape, num_items):
     _require_cuda()
     bsz, seq, vocab = shape
@@ -144,7 +141,7 @@ def test_bit_identical_boundary_shapes_signed_zeros_and_all_ignored(shape, num_i
     assert _uint8_equal(grad_cand_i, grad_ref_i)
 
 
-@pytest.mark.parametrize("seq_len", [2048, 8192])
+@pytest.mark.parametrize("seq_len", _RECIPE_LENGTHS)
 def test_bit_identical_at_gpt_oss_recipe_shape(seq_len):
     _require_cuda()
     vocab = 201088
@@ -179,5 +176,26 @@ def test_warmup_compiles_once():
     assert len(_deferred_ce_bwd_kernel.cache[device.index]) == before_bwd
 
 
+@gpu_test_main(exact_world_size=1, prefix="deferred_cross_entropy", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for shape, num_items in _BOUNDARY_CASES:
+        record_check(
+            checks,
+            f"bit_identical_{'x'.join(map(str, shape))}_items_{num_items}",
+            lambda shape=shape, num_items=num_items: test_bit_identical_boundary_shapes_signed_zeros_and_all_ignored(
+                shape, num_items
+            ),
+        )
+    for seq_len in _RECIPE_LENGTHS:
+        record_check(
+            checks,
+            f"bit_identical_gpt_oss_recipe_s{seq_len}",
+            lambda seq_len=seq_len: test_bit_identical_at_gpt_oss_recipe_shape(seq_len),
+        )
+    record_check(checks, "warmup_compiles_once", test_warmup_compiles_once)
+    return {"checks": checks}
+
+
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    run()

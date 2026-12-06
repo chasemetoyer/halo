@@ -58,6 +58,7 @@ def test_falls_back_when_loss_utils_nn_is_overridden(patched_loss_utils):
 
     class _FakeF:
         cross_entropy = staticmethod(sentinel)
+        pad = staticmethod(torch.nn.functional.pad)
 
     class _FakeNN:
         functional = _FakeF
