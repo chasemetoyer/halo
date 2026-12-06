@@ -75,9 +75,9 @@ def check(tokens):
                 times[candidate_arm] = (time.perf_counter() - start) * 1000
         if block >= 2:
             samples.append(12 * (times[False] - times[True]))
-    print(
+    print(  # noqa: T201
         tokens, "projected 12-layer paired differences ms", samples, "median", statistics.median(samples), flush=True
-    )  # noqa: T201
+    )
 
 
 if __name__ == "__main__":
