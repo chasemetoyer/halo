@@ -1,5 +1,8 @@
 """Single full-attention layer check using the installed Transformers sink implementation."""
 
+import statistics
+import time
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import torch
@@ -56,6 +59,25 @@ def check(tokens):
         "byte parity passed; retained storage bytes including shared masks:",
         sum(frame.retained_storages.values()),
     )
+
+    samples = []
+    for block in range(14):
+        times = {}
+        for candidate_arm in (False, True) if block % 2 == 0 else (True, False):
+            context = (
+                patch.object(hf_flex, "compile_friendly_flex_attention", hooked) if candidate_arm else nullcontext()
+            )
+            with context:
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+                trial()
+                torch.cuda.synchronize()
+                times[candidate_arm] = (time.perf_counter() - start) * 1000
+        if block >= 2:
+            samples.append(12 * (times[False] - times[True]))
+    print(
+        tokens, "projected 12-layer paired differences ms", samples, "median", statistics.median(samples), flush=True
+    )  # noqa: T201
 
 
 if __name__ == "__main__":
