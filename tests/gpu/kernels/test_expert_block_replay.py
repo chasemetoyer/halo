@@ -185,17 +185,29 @@ def run(ctx) -> dict:
     log(f"Expert-block replay tests on {torch.cuda.get_device_name()}")
     experts = _layer()
     checks: dict[str, bool] = {}
-    for name, test in (
-        ("block_replay_bitwise_no_block_kernel", test_the_block_replay_is_bitwise_and_runs_no_block_kernel),
-        (
-            "block_output_past_budget_replays_gemms_only",
-            test_a_block_whose_output_misses_the_budget_replays_its_gemms_only,
-        ),
-        ("block_missing_a_product_not_kept", test_a_block_missing_one_base_product_is_not_kept),
-        ("past_budget_nothing_replays", test_past_the_memory_budget_nothing_replays),
-        ("non_reentrant_keeps_nothing", test_a_non_reentrant_checkpoint_keeps_nothing),
-    ):
-        record_check(checks, name, functools.partial(test, experts))
+    record_check(
+        checks,
+        "block_replay_bitwise_no_block_kernel",
+        functools.partial(test_the_block_replay_is_bitwise_and_runs_no_block_kernel, experts),
+    )
+    record_check(
+        checks,
+        "block_output_past_budget_replays_gemms_only",
+        functools.partial(test_a_block_whose_output_misses_the_budget_replays_its_gemms_only, experts),
+    )
+    record_check(
+        checks,
+        "block_missing_a_product_not_kept",
+        functools.partial(test_a_block_missing_one_base_product_is_not_kept, experts),
+    )
+    record_check(
+        checks, "past_budget_nothing_replays", functools.partial(test_past_the_memory_budget_nothing_replays, experts)
+    )
+    record_check(
+        checks,
+        "non_reentrant_keeps_nothing",
+        functools.partial(test_a_non_reentrant_checkpoint_keeps_nothing, experts),
+    )
     return {"checks": checks}
 
 
