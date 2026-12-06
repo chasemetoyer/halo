@@ -180,6 +180,15 @@ def test_a_non_reentrant_checkpoint_keeps_nothing(experts):
     _assert_bitwise(grads, stock, "non-reentrant")
 
 
+def test_an_adapted_projection_keeps_its_block_off_the_replay(experts):
+    tokens = torch.zeros(TOKENS, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    assert experts._expert_block_replay_attrs(tokens, torch.bfloat16) == ("gate_proj_gmm", "up_proj_gmm", "down_proj")
+    with patch.object(experts, "_expert_lora_attrs", frozenset({"down_proj"})):
+        assert experts._expert_block_replay_attrs(tokens, torch.bfloat16) == ()
+        with patch.object(experts, "_expert_adapters_enabled", False):
+            assert experts._expert_block_replay_attrs(tokens, torch.bfloat16) != ()
+
+
 @gpu_test_main(exact_world_size=1, prefix="expert_block_replay", partial_state=False)
 def run(ctx) -> dict:
     log(f"Expert-block replay tests on {torch.cuda.get_device_name()}")
@@ -207,6 +216,11 @@ def run(ctx) -> dict:
         checks,
         "non_reentrant_keeps_nothing",
         functools.partial(test_a_non_reentrant_checkpoint_keeps_nothing, experts),
+    )
+    record_check(
+        checks,
+        "adapted_projection_not_replayed",
+        functools.partial(test_an_adapted_projection_keeps_its_block_off_the_replay, experts),
     )
     return {"checks": checks}
 

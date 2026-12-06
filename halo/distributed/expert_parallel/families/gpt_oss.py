@@ -192,9 +192,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Gate, up and down, where the fused combine reads the gate and up biases and no expert adapter runs: every
         consumer of the permuted rows and of the combine's output is then a base projection."""
         gate_bias, up_bias = self._gate_up_biases()
-        if self._expert_adapters_enabled or not self._uses_fused_bias_glu(tokens, gate_bias, up_bias, output_dtype):
+        attrs = (*self._deinterleaved_gate_up_attrs(), "down_proj")
+        adapted = self._expert_adapters_enabled and not self._expert_lora_attrs.isdisjoint(attrs)
+        if adapted or not self._uses_fused_bias_glu(tokens, gate_bias, up_bias, output_dtype):
             return ()
-        return (*self._deinterleaved_gate_up_attrs(), "down_proj")
+        return attrs
 
     def _replay_expert_ffn(
         self,
