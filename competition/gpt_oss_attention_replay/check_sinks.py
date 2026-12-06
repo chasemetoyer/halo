@@ -10,7 +10,7 @@ from torch.nn.attention.flex_attention import AuxOutput, create_block_mask
 from torch.utils.checkpoint import checkpoint
 from transformers.integrations import flex_attention as hf_flex
 
-from competition.gpt_oss_attention_replay.replay import AttentionFrame
+from halo.models.attention.gpt_oss_attention_replay import AttentionFrame
 
 
 def check(tokens):
