@@ -10,7 +10,11 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.fused_glu import GluCombine, find_expert_bias_refusal, fused_glu_enabled
-from halo.kernels.moe_permute import MoEExpertBiasGather
+from halo.kernels.moe_permute import (
+    MoEExpertBiasGather,
+    find_unpermute_bias_refusal,
+    warm_unpermute_bias_kernels,
+)
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
@@ -155,6 +159,34 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias. Where the
         activation can read the gate and up biases (:meth:`_uses_fused_bias_glu`), it takes them by expert id, and
         neither is gathered to ``[rows, M]``."""
+        down = self._grouped_expert_ffn_without_down_bias(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+        bias = getattr(self, "down_proj_bias", None)
+        # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
+        return down if bias is None else down + MoEExpertBiasGather.apply(bias, sorted_expert_ids)
+
+    def _grouped_expert_ffn_for_unpermute(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Defer a frozen compute-dtype ``down_proj_bias`` to :class:`MoEWeightedUnpermute`, saving its gather and
+        elementwise add."""
+        down_bias = getattr(self, "down_proj_bias", None)
+        if not self._uses_fused_unpermute_bias(sorted_tokens, down_bias, output_dtype):
+            return self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype), None
+        return self._grouped_expert_ffn_without_down_bias(
+            sorted_tokens, offs, sorted_expert_ids, output_dtype
+        ), down_bias
+
+    def _grouped_expert_ffn_without_down_bias(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate_bias, up_bias = self._gate_up_biases()
         if self._uses_fused_bias_glu(sorted_tokens, gate_bias, up_bias, output_dtype):
@@ -165,7 +197,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
             up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
             gated = self._gptoss_glu(gate, up)
-        return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
+        return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
 
     def _uses_fused_bias_glu(
         self,
@@ -177,6 +209,15 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Whether the fused activation reads the gate and up biases itself: wherever ``GluCombine.with_expert_bias``
         takes them. A trainable bias keeps the gather, whose backward is its gradient."""
         return find_expert_bias_refusal(gate_bias, up_bias, dtype=dtype, on_cuda=tokens.is_cuda) is None
+
+    def _uses_fused_unpermute_bias(
+        self,
+        tokens: torch.Tensor,
+        down_bias: torch.Tensor | None,
+        dtype: torch.dtype,
+    ) -> bool:
+        """Whether :class:`MoEWeightedUnpermute` reads ``down_bias`` itself: CUDA only, frozen in ``dtype``."""
+        return find_unpermute_bias_refusal(down_bias, dtype=dtype, on_cuda=tokens.is_cuda) is None
 
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
@@ -194,6 +235,18 @@ class EPGptOssMoELayer(EPMoELayerBase):
             refusal = find_expert_bias_refusal(*self._gate_up_biases(), dtype=dtype, on_cuda=device.type == "cuda")
             path = "read inside the fused activation" if refusal is None else f"gathered, since {refusal}"
             logger.info(f"{type(self).__name__}: gate and up expert biases {path}")
+
+    def _warm_permute_kernels(
+        self, num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        super()._warm_permute_kernels(num_tokens, hidden, top_k, device, dtype)
+        down_bias = getattr(self, "down_proj_bias", None)
+        refusal = find_unpermute_bias_refusal(down_bias, dtype=dtype, on_cuda=device.type == "cuda")
+        if refusal is None:
+            warm_unpermute_bias_kernels(num_tokens, self.experts_per_rank, hidden, top_k, device, dtype)
+        if is_global_main_process():
+            path = "read inside MoEWeightedUnpermute" if refusal is None else f"gathered, since {refusal}"
+            logger.info(f"{type(self).__name__}: down expert bias {path}")
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """The latched combine in the layout each path hands it: grouped-GEMM and ETP store the halves contiguous, the

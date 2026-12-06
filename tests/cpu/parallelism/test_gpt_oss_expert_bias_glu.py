@@ -7,8 +7,9 @@ import pytest
 import torch
 
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
-from halo.kernels import fused_glu
+from halo.kernels import fused_glu, moe_permute
 from halo.kernels.fused_glu import GluCombine
+from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
 from tests.common.fake_cuda import CudaLike
 from tests.common.grouped_gemm_layers import gemm_layer
 
@@ -100,6 +101,88 @@ def test_the_bias_read_gets_each_table_with_its_half_and_keeps_the_down_projecti
     assert gate_bias is layer.gate_proj_gmm_bias and up_bias is layer.up_proj_gmm_bias
     assert expert_ids is sorted_expert_ids
     assert torch.equal(read, gathered)
+
+
+def _unpermute_bias_refuses(layer: EPGptOssMoELayer, on_cuda: bool, down_bias) -> bool:
+    expert_out = torch.zeros(ROWS, layer.hidden_dim, dtype=torch.bfloat16)
+    weights = torch.ones(ROWS, dtype=torch.bfloat16)
+    token_idx = torch.arange(ROWS, dtype=torch.long)
+    inv_map = build_inv_map(token_idx, ROWS, 1)
+    expert_ids = torch.zeros(ROWS, dtype=torch.long)
+    if on_cuda:
+        expert_out = expert_out.as_subclass(CudaLike)
+    try:
+        MoEWeightedUnpermute.apply(expert_out, weights, token_idx, inv_map, down_bias, expert_ids)
+    except ValueError:
+        return True
+    return False
+
+
+def test_the_layer_defers_down_bias_exactly_where_unpermute_accepts_it(subtests, monkeypatch):
+    """One refusal rule governs ``EPGptOssMoELayer._uses_fused_unpermute_bias`` and ``MoEWeightedUnpermute``."""
+    monkeypatch.setattr(moe_permute, "gather_reduce_rows", lambda src, *args, **kwargs: src)
+    layer = _frozen_layer()
+    trainable = layer.down_proj_bias.detach().clone().requires_grad_(True)
+    cases = {
+        "frozen bf16 bias": (True, layer.down_proj_bias),
+        "trainable down bias": (True, trainable),
+        "no down bias": (True, None),
+        "fp32 down bias (fp32_experts)": (True, layer.down_proj_bias.float()),
+        "CPU tokens": (False, layer.down_proj_bias),
+    }
+    reads = {}
+    for case, (on_cuda, down_bias) in cases.items():
+        with subtests.test(case):
+            tokens = torch.zeros(ROWS, 4).as_subclass(CudaLike) if on_cuda else torch.zeros(ROWS, 4)
+            reads[case] = layer._uses_fused_unpermute_bias(tokens, down_bias, torch.bfloat16)
+            assert reads[case] != _unpermute_bias_refuses(layer, on_cuda, down_bias)
+    assert reads == {case: case == "frozen bf16 bias" for case in cases}, reads
+
+
+def test_unpermute_bias_validation_rejects_malformed_operands(subtests):
+    expert_out = torch.zeros(ROWS, 8, dtype=torch.bfloat16).as_subclass(CudaLike)
+    weights = torch.ones(ROWS, dtype=torch.bfloat16)
+    token_idx = torch.arange(ROWS, dtype=torch.long)
+    inv_map = build_inv_map(token_idx, ROWS, 1)
+    bias = torch.zeros(4, 8, dtype=torch.bfloat16)
+    expert_ids = torch.zeros(ROWS, dtype=torch.long)
+    bad = {
+        "bias without expert_ids": (expert_out, bias, None, "together"),
+        "expert_ids without bias": (expert_out, None, expert_ids, "together"),
+        "wrong bias width": (expert_out, bias[:, :-1], expert_ids, r"\[experts, 8\] table"),
+        "int32 expert_ids": (expert_out, bias, expert_ids.int(), "int64"),
+        "wrong expert_ids length": (expert_out, bias, expert_ids[:-1], "one int64 id per row"),
+    }
+    for name, (eo, b, eids, msg) in bad.items():
+        with subtests.test(name), pytest.raises(ValueError, match=msg):
+            MoEWeightedUnpermute.apply(eo, weights, token_idx, inv_map, b, eids)
+
+
+def test_deferred_down_bias_matches_gathered_ffn_output(monkeypatch):
+    """Deferring ``down_proj_bias`` leaves only the bias add out of ``_grouped_expert_ffn_without_down_bias``."""
+    layer = _frozen_layer()
+    sorted_tokens, offs, sorted_expert_ids = _sorted_receive(layer)
+    gathered = layer._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, torch.bfloat16)
+
+    monkeypatch.setattr(EPGptOssMoELayer, "_uses_fused_unpermute_bias", lambda *args: True)
+    raw_down, deferred_bias = layer._grouped_expert_ffn_for_unpermute(
+        sorted_tokens, offs, sorted_expert_ids, torch.bfloat16
+    )
+    assert deferred_bias is layer.down_proj_bias
+    assert torch.equal(raw_down + deferred_bias[sorted_expert_ids], gathered)
+
+
+@pytest.mark.parametrize("extra_args", ((), (None, None)), ids=("4-arg", "6-arg"))
+@pytest.mark.parametrize("weight_grad", (False, True), ids=("frozen-weights", "grad-weights"))
+def test_unpermute_backward_matches_forward_arity(extra_args, weight_grad):
+    token_idx = torch.arange(ROWS, dtype=torch.long)
+    inv_map = build_inv_map(token_idx, ROWS, 1)
+    eo = torch.randn(ROWS, 8, dtype=torch.float64, requires_grad=True)
+    w = torch.rand(ROWS, dtype=torch.float64, requires_grad=weight_grad)
+    out = MoEWeightedUnpermute.apply(eo, w, token_idx, inv_map, *extra_args)
+    out.sum().backward()
+    assert eo.grad is not None
+    assert (w.grad is not None) == weight_grad
 
 
 if __name__ == "__main__":
