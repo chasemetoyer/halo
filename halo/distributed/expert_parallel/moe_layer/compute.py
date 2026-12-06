@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable
 
@@ -50,10 +51,17 @@ def _replays_base_gemm(base: torch.Tensor, weight: torch.Tensor, x: torch.Tensor
     )
 
 
+@functools.cache
+def _device_total_memory(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).total_memory
+
+
 def _fits_gemm_replay_budget(output: torch.Tensor) -> bool:
-    """Whether the device's allocated total, ``output`` included, sits within the replay's share of its memory."""
-    total = torch.cuda.get_device_properties(output.device).total_memory
-    return torch.cuda.memory_allocated(output.device) <= moe_gemm_replay_memory_fraction() * total
+    """Whether the device's allocated total, ``output`` included, sits within the replay's share of its memory. Reads
+    the nested stats, as ``memory_allocated`` flattens and sorts every allocator counter on each call of a CPU-bound
+    step."""
+    allocated = torch.cuda.memory_stats_as_nested_dict(output.device)["allocated_bytes"]["all"]["current"]
+    return allocated <= moe_gemm_replay_memory_fraction() * _device_total_memory(output.device)
 
 
 class EPExpertComputeMixin:
