@@ -41,11 +41,16 @@ def check(tokens):
     ):
         candidate = trial()
         assert (capture.call_count, replay.call_count) == (1, 1)
+    retained = module._halo_attention_replay_bytes
+    output_bytes = tokens * config.num_attention_heads * module.head_dim * 2
+    two_aux_bytes = tokens * config.num_attention_heads * 2 * 4
+    # Allow up to one MiB of shared block-mask metadata in this single-layer inventory.
+    assert output_bytes <= retained <= output_bytes + two_aux_bytes + 2**20, retained
     for a, b in zip(stock, candidate, strict=True):
         assert torch.isfinite(a).all() and torch.equal(
             a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
         )
-    print(tokens, "integrated output/d_hidden byte parity, capture/replay 1/1")  # noqa: T201
+    print(tokens, "integrated output/d_hidden byte parity, capture/replay 1/1; retained bytes", retained)  # noqa: T201
 
 
 if __name__ == "__main__":

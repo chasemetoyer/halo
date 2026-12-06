@@ -99,7 +99,7 @@ def _install_flex_dispatch():
         state = _active_frame.get()
         if state is None:
             return original(q, k, v, **kwargs)
-        frame, recompute = state
+        frame, recompute, owner = state
 
         def attention(*inputs):
             out, aux = original(*inputs, **kwargs)
@@ -109,6 +109,7 @@ def _install_flex_dispatch():
             out, lse = frame.replay(q, k, v)
         else:
             out, lse = frame.capture(attention, q, k, v)
+            owner._halo_attention_replay_bytes = sum(frame.retained_storages.values())
         return out, AuxOutput(lse=lse)
 
     dispatch._halo_attention_replay = True
@@ -146,7 +147,7 @@ def install_full_attention_replay(attention):
         else:
             slot = scope.slot(attention, "full_attention")
             slot["frame"] = AttentionFrame()
-        token = _active_frame.set((slot["frame"], scope.is_recompute))
+        token = _active_frame.set((slot["frame"], scope.is_recompute, attention))
         try:
             return original(hidden_states, *args, **kwargs)
         finally:
