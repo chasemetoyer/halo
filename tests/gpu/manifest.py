@@ -592,6 +592,7 @@ MANIFEST: dict[str, TestSpec] = {
         args_matrix=tuple(f"--family {family}" for family in _TINY_MOE_FAMILIES),
         timeout=900,
     ),
+    "kernels/test_expert_block_replay.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=300),
     "kernels/test_expert_gemm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_expert_gemm_replay.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=300),
     "kernels/test_grouped_mm_empty_groups.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
