@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.fused_glu import GluCombine, find_expert_bias_refusal, fused_glu_enabled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -136,6 +141,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _deinterleaved_gate_up_attrs(self) -> tuple[str, str]:
         return ("gate_proj_gmm", "up_proj_gmm") if hasattr(self, "gate_proj_gmm") else ("gate_proj", "up_proj")
 
+    def _gate_up_biases(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
+        return getattr(self, f"{gate_attr}_bias", None), getattr(self, f"{up_attr}_bias", None)
+
     def _grouped_expert_ffn(
         self,
         sorted_tokens: torch.Tensor,
@@ -143,10 +152,11 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias. Frozen gate
-        and up biases are read by expert id inside the activation, so neither is gathered to ``[rows, M]``."""
+        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias. Where the
+        activation can read the gate and up biases (:meth:`_uses_fused_bias_glu`), it takes them by expert id, and
+        neither is gathered to ``[rows, M]``."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate_bias, up_bias = (getattr(self, f"{attr}_bias", None) for attr in (gate_attr, up_attr))
+        gate_bias, up_bias = self._gate_up_biases()
         if self._uses_fused_bias_glu(sorted_tokens, gate_bias, up_bias, output_dtype):
             gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
             up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
@@ -164,12 +174,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
         up_bias: torch.Tensor | None,
         dtype: torch.dtype,
     ) -> bool:
-        """Whether the fused activation reads the gate and up biases itself: on CUDA with the fused GLU on, both biases
-        present, frozen and in the compute dtype. A trainable bias keeps the gather, whose backward is its gradient."""
-        on_fused_kernel = tokens.is_cuda and fused_glu_enabled()
-        return on_fused_kernel and all(
-            bias is not None and not bias.requires_grad and bias.dtype == dtype for bias in (gate_bias, up_bias)
-        )
+        """Whether the fused activation reads the gate and up biases itself: wherever ``GluCombine.with_expert_bias``
+        takes them. A trainable bias keeps the gather, whose backward is its gradient."""
+        return find_expert_bias_refusal(gate_bias, up_bias, dtype=dtype, on_cuda=tokens.is_cuda) is None
 
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
@@ -178,6 +185,15 @@ class EPGptOssMoELayer(EPMoELayerBase):
         bias = getattr(self, f"{weight_attr}_bias", None)
         # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
+
+    def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+        """The grouped FFN's warm-up, then one line per layer on the main process: whether the grouped path reads its
+        gate and up biases inside the activation, the form the warm-up just compiled, or gathers them, and why."""
+        super()._warm_expert_gemm(device, dtype, hidden)
+        if is_global_main_process():
+            refusal = find_expert_bias_refusal(*self._gate_up_biases(), dtype=dtype, on_cuda=device.type == "cuda")
+            path = "read inside the fused activation" if refusal is None else f"gathered, since {refusal}"
+            logger.info(f"{type(self).__name__}: gate and up expert biases {path}")
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """The latched combine in the layout each path hands it: grouped-GEMM and ETP store the halves contiguous, the

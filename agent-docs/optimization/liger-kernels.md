@@ -220,11 +220,14 @@ One row-strided kernel pair (`halo/kernels/fused_glu.py`) serves every combine, 
 (`silu`, `gelu_tanh`, `clamped_silu`, `silu_then_clamp`, `gptoss`): the activation, the clamp placement and
 GptOss's `up + 1` are `tl.constexpr`, `alpha` and the bound runtime arguments. On a layer storing one fused
 `[gate | up]` projection, a latched `GluCombine` runs its packed form (`GluCombine.packed`), which reads
-both halves in place and writes one `[..., 2M]` gradient. Its bias form (`GluCombine.with_expert_bias`) takes
-the raw gate and up projections, frozen `[E, M]` bias tables and each row's expert id. The kernel adds each
-row's biases and rounds each sum to the operand dtype where torch's add rounds it, so it matches the gathered
-add to the bit. It computes no bias gradient, and raises on a trainable bias, on CPU and under
-`HALO_FUSED_GLU=0`.
+both halves in place and writes one `[..., 2M]` gradient.
+
+The bias form (`GluCombine.with_expert_bias`) takes the raw gate and up projections, frozen `[E, M]` bias
+tables and each row's expert id. The kernel adds each row's biases and rounds each sum to the operand dtype where
+torch's add rounds it, so it matches the gathered add to the bit. It computes no bias gradient, and it raises
+wherever `find_expert_bias_refusal` names a reason: on CPU, under `HALO_FUSED_GLU=0`, and on a missing or
+trainable bias or one in another dtype than the projections. The expert ids must lie in `[0, E)`, which the
+kernel does not check.
 
 Each wrapped layer logs the executed path at construction (`grouped_mm=True, glu_combine=silu`, or
 `glu_combine=eager`, as every layer reads under `HALO_FUSED_GLU=0`); `tests/gpu/kernels/test_fused_glu.py`

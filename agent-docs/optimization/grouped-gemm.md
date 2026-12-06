@@ -65,7 +65,7 @@ The bias gather, `MoEExpertBiasGather` in `EPGptOssMoELayer`'s grouped path, com
 
 On that gpt-oss-20b EP step the atomic-free path runs about 5× faster than the default backward, and board power rises from about 34% to about 56% of the limit. Plain FSDP with grouped GEMM runs about 1.65× faster. The loss curve is identical.
 
-Frozen gate and up biases skip the broadcast. GptOss's fused activation reads them by expert id ([GPT-OSS → EP layer](../models/gpt-oss.md#ep-layer)), so the grouped path gathers only the down bias. On one H200 at gpt-oss-20b's expert shapes, 8,192 tokens at top-4, the expert block's forward runs 11% faster and its backward 2% slower, 4.7% faster in all, with outputs and token gradients bit-identical.
+Where GptOss's fused activation reads the gate and up biases by expert id ([GPT-OSS → EP layer](../models/gpt-oss.md#ep-layer) says when), they skip the broadcast, and the grouped path gathers only the down bias. On one H200 at gpt-oss-20b's expert shapes, 8,192 tokens at top-4, the expert block's forward runs 11% faster and its backward 2% slower, 4.7% faster in all, with outputs and token gradients bit-identical.
 
 ### The atomic-free gather-reduce permute
 

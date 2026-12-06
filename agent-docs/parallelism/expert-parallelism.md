@@ -438,8 +438,8 @@ run dtype and at fp32, the expert biases' dtype under `fp32_experts` (`_warm_ind
 The bf16 grouped GEMM's forward and input gradient pick one of two CUTLASS tiles by the mean rows per local expert,
 which follow the routing; the small tile serves 128 rows or fewer
 ([Grouped GEMM](../optimization/grouped-gemm.md#tile-selection)). So the same pass runs the layer's own expert FFN, forward and backward, at one row per local expert and at 129 (`_warm_expert_gemm`), with the
-expert adapters on even when that first forward has them off. With frozen gate and up biases it compiles GptOss's
-bias-reading activation, the form its grouped path then runs ([GPT-OSS](../models/gpt-oss.md#ep-layer)). Its backward
+expert adapters on even when that first forward has them off. Where GptOss's grouped path reads its gate and up
+biases inside the activation ([GPT-OSS](../models/gpt-oss.md#ep-layer)), it compiles that bias-reading form. Its backward
 takes the gradients of the expert parameters as well as the tokens', so it also runs a trainable expert bias's gather
 backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two

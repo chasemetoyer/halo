@@ -379,25 +379,17 @@ class _FusedExpertBiasGLU(torch.autograd.Function):
 def _validate_expert_bias_operands(
     gate: torch.Tensor, up: torch.Tensor, gate_bias: torch.Tensor, up_bias: torch.Tensor, expert_ids: torch.Tensor
 ) -> None:
-    """Raise unless ``gate`` and ``up`` share one ``[..., M]`` shape, each bias is a frozen ``[E, M]`` table of its
-    operand's dtype, and ``expert_ids`` holds one int64 id per row."""
-    if gate.shape != up.shape or gate_bias.shape != up_bias.shape:
+    """Raise unless ``gate`` and ``up`` share one ``[..., M]`` shape and dtype, each bias is an ``[E, M]`` table, and
+    ``expert_ids`` holds one int64 id per row."""
+    if gate.shape != up.shape or gate.dtype != up.dtype or gate_bias.shape != up_bias.shape:
         raise ValueError(
-            f"gate {tuple(gate.shape)} and up {tuple(up.shape)} must share one shape, and so must gate_bias "
-            f"{tuple(gate_bias.shape)} and up_bias {tuple(up_bias.shape)}."
+            f"gate {tuple(gate.shape)} {gate.dtype} and up {tuple(up.shape)} {up.dtype} must share one shape and "
+            f"dtype, and gate_bias {tuple(gate_bias.shape)} and up_bias {tuple(up_bias.shape)} one shape."
         )
     width = gate.shape[-1]
-    for name, bias, operand in (("gate_bias", gate_bias, gate), ("up_bias", up_bias, up)):
-        if bias.dim() != 2 or bias.shape[1] != width or bias.dtype != operand.dtype:
-            raise ValueError(
-                f"{name} must be an [experts, {width}] table in the operand dtype {operand.dtype}, got "
-                f"{tuple(bias.shape)} {bias.dtype}: torch would promote a mixed-dtype add, which the kernel does not."
-            )
-        if bias.requires_grad:
-            raise ValueError(
-                f"{name} requires grad, but GluCombine.with_expert_bias computes no bias gradient; add a trainable "
-                f"bias through MoEExpertBiasGather and call the combine instead."
-            )
+    for name, bias in (("gate_bias", gate_bias), ("up_bias", up_bias)):
+        if bias.dim() != 2 or bias.shape[1] != width:
+            raise ValueError(f"{name} must be an [experts, {width}] table, got {tuple(bias.shape)}.")
     if expert_ids.dtype != torch.long or expert_ids.shape != gate.shape[:-1]:
         raise ValueError(
             f"expert_ids must hold one int64 id per row, shape {tuple(gate.shape[:-1])}; got "
@@ -407,6 +399,26 @@ def _validate_expert_bias_operands(
 
 def fused_glu_enabled() -> bool:
     return _FUSED_GLU_ENABLED
+
+
+def find_expert_bias_refusal(
+    gate_bias: torch.Tensor | None, up_bias: torch.Tensor | None, *, dtype: torch.dtype, on_cuda: bool
+) -> str | None:
+    """Why :meth:`GluCombine.with_expert_bias` cannot read these bias tables for projections of ``dtype``, or None when
+    it can: on CUDA with the fused GLU on, both tables present, frozen and in ``dtype``. A bias in another dtype would
+    make torch's add promote, where the kernel rounds to ``dtype``."""
+    if not on_cuda:
+        return "the operands are not on CUDA"
+    if not fused_glu_enabled():
+        return "HALO_FUSED_GLU=0"
+    for name, bias in (("gate_bias", gate_bias), ("up_bias", up_bias)):
+        if bias is None:
+            return f"there is no {name}"
+        if bias.requires_grad:
+            return f"{name} requires grad, and the kernel computes no bias gradient"
+        if bias.dtype != dtype:
+            return f"{name} is {bias.dtype}, not the operand dtype {dtype}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -464,12 +476,14 @@ class GluCombine:
         expert_ids: torch.Tensor,
     ) -> torch.Tensor:
         """``self(gate + gate_bias[expert_ids], up + up_bias[expert_ids])``, with each row's bias read in the kernel and
-        each sum rounded to its operand's dtype, as torch's add rounds it, before the activation. Fused CUDA only, and
-        frozen biases only, since it computes no bias gradient; raises otherwise."""
-        if not (gate.is_cuda and fused_glu_enabled()):
-            raise RuntimeError(
-                "GluCombine.with_expert_bias runs only the fused CUDA kernel; on CPU or under HALO_FUSED_GLU=0, add "
-                "the gathered bias rows and call the combine."
+        each sum rounded to its operand's dtype, as torch's add rounds it, before the activation. Raises where
+        :func:`find_expert_bias_refusal` names a reason, and on a malformed shape or id dtype. Each id must lie in
+        ``[0, E)``, which the kernel does not check: ``sort_routing_by_expert`` keeps only local ids and asserts so."""
+        refusal = find_expert_bias_refusal(gate_bias, up_bias, dtype=gate.dtype, on_cuda=gate.is_cuda)
+        if refusal is not None:
+            raise ValueError(
+                f"GluCombine.with_expert_bias cannot read these biases: {refusal}. Add the bias rows "
+                f"MoEExpertBiasGather gathers and call the combine instead."
             )
         _validate_expert_bias_operands(gate, up, gate_bias, up_bias, expert_ids)
         return _FusedExpertBiasGLU.apply(

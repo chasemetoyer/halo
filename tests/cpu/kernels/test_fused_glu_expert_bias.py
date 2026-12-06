@@ -74,8 +74,9 @@ _REFUSED = {
     "bias in another dtype than its operand": (lambda o: {**o, "up_bias": o["up_bias"].float()}, "operand dtype"),
     "bias narrower than the operands": (
         lambda o: {**o, "gate_bias": o["gate_bias"][:, :-1], "up_bias": o["up_bias"][:, :-1]},
-        "table in the operand dtype",
+        rf"\[experts, {WIDTH}\] table",
     ),
+    "gate and up in two dtypes": (lambda o: {**o, "up": o["up"].float()}, "one shape and dtype"),
     "bias tables of two shapes": (lambda o: {**o, "up_bias": torch.cat([o["up_bias"], o["up_bias"]])}, "one shape"),
     "gate and up of two shapes": (lambda o: {**o, "up": o["up"][:-1]}, "one shape"),
     "int32 expert ids": (lambda o: {**o, "expert_ids": o["expert_ids"].int()}, "int64"),
@@ -84,7 +85,8 @@ _REFUSED = {
 
 
 def test_operands_the_kernel_would_misread_raise_before_the_launch(subtests, monkeypatch):
-    """No bias gradient, no promotion, no bounds check in the kernel: each would be a silent error, so each is a raise."""
+    """No bias gradient, no promotion and no shape check in the kernel: each would be a silent error, so each is a raise.
+    The ids' range is not checked: the caller keeps them in ``[0, E)``, as ``with_expert_bias`` states."""
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
     monkeypatch.setattr(fused_glu, "_FusedExpertBiasGLU", _NoKernel())
     combine = GluCombine.gptoss(ALPHA, LIMIT)
@@ -99,10 +101,10 @@ def test_without_the_fused_kernel_it_raises_rather_than_falling_back(monkeypatch
     monkeypatch.setattr(fused_glu, "_FusedExpertBiasGLU", _NoKernel())
     combine = GluCombine.gptoss(ALPHA, LIMIT)
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
-    with pytest.raises(RuntimeError, match="fused CUDA kernel"):
+    with pytest.raises(ValueError, match="not on CUDA"):
         combine.with_expert_bias(**_operands())
     monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", False)
-    with pytest.raises(RuntimeError, match="HALO_FUSED_GLU=0"):
+    with pytest.raises(ValueError, match="HALO_FUSED_GLU=0"):
         combine.with_expert_bias(**_on_cuda(_operands()))
 
 

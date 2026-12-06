@@ -6,6 +6,7 @@ that path launches.
     torchrun --nproc_per_node=1 tests/gpu/kernels/test_gpt_oss_expert_bias_glu.py
 """
 
+from unittest import TestCase
 from unittest.mock import patch
 
 import torch
@@ -13,6 +14,7 @@ from torch import nn
 from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
 
+from halo.distributed.expert_parallel.families import gpt_oss
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.kernels import fused_glu
 from halo.kernels.moe_permute import MoEExpertBiasGather
@@ -122,12 +124,13 @@ def _clear_glu_binaries() -> None:
         kernel.device_caches.clear()
 
 
-def _warm(layer: EPGptOssMoELayer) -> list[int]:
-    """Binaries the layer's first-forward warm-up leaves compiled, from an empty cache."""
+def _warm(layer: EPGptOssMoELayer) -> tuple[list[int], list[str]]:
+    """Binaries the layer's first-forward warm-up leaves compiled, from an empty cache, and the lines it logs."""
     _clear_glu_binaries()
-    layer._warm_expert_kernels(torch.device("cuda"), torch.bfloat16, HIDDEN, TOP_K)
+    with TestCase().assertLogs(gpt_oss.logger, level="INFO") as logged:
+        layer._warm_expert_kernels(torch.device("cuda"), torch.bfloat16, HIDDEN, TOP_K)
     torch.cuda.synchronize()
-    return _glu_binaries()
+    return _glu_binaries(), logged.output
 
 
 def _run_every_receive(layer: EPGptOssMoELayer) -> None:
@@ -142,19 +145,21 @@ def _run_every_receive(layer: EPGptOssMoELayer) -> None:
 
 
 def test_the_warm_up_compiles_every_binary_the_bias_reading_path_launches():
-    """The biases are frozen before the first forward, so the warm-up runs the bias-reading kernels; a binary first
-    compiled at a later receive would stall a dispatched run's peers."""
+    """The biases are frozen before the first forward, so the warm-up runs the bias-reading kernels and says so; a binary
+    first compiled at a later receive would stall a dispatched run's peers."""
     layer = _layer()
-    warm = _warm(layer)
+    warm, logged = _warm(layer)
+    assert any(line.endswith("gate and up expert biases read inside the fused activation") for line in logged), logged
     _run_every_receive(layer)
     assert _glu_binaries() == warm, f"binaries after the warm-up {warm}, after every receive {_glu_binaries()}"
 
 
 def test_the_warm_up_check_sees_a_binary_left_cold():
-    """The negative control: biases still trainable at the warm-up leave the bias-reading kernels uncompiled, and the
-    first receive after freezing compiles them."""
+    """The negative control: biases still trainable at the warm-up leave the bias-reading kernels uncompiled, the
+    warm-up logs the gather and why, and the first receive after freezing compiles them."""
     layer = _layer(frozen=False)
-    warm = _warm(layer)
+    warm, logged = _warm(layer)
+    assert any("gate and up expert biases gathered, since gate_bias requires grad" in line for line in logged), logged
     layer.requires_grad_(False)
     _run_every_receive(layer)
     after = _glu_binaries()

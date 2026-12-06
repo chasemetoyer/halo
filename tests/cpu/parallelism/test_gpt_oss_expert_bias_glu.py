@@ -20,35 +20,50 @@ def _frozen_layer() -> EPGptOssMoELayer:
     return gemm_layer("gpt_oss", "ep1", "defaults").requires_grad_(False)
 
 
-def _uses_bias_read(layer: EPGptOssMoELayer, tokens: torch.Tensor, **overrides) -> bool:
-    biases = {"gate_bias": layer.gate_proj_gmm_bias, "up_bias": layer.up_proj_gmm_bias, **overrides}
-    return layer._uses_fused_bias_glu(tokens, biases["gate_bias"], biases["up_bias"], torch.bfloat16)
+class _StubKernel:
+    def apply(self, *args):
+        return None
 
 
-def test_frozen_biases_in_the_compute_dtype_select_the_bias_read(monkeypatch):
-    monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", True)
+def _with_expert_bias_refuses(layer: EPGptOssMoELayer, on_cuda: bool, gate_bias, up_bias) -> bool:
+    """Whether ``with_expert_bias`` raises for these biases on bf16 projections, its kernel stubbed out."""
+    width = layer.gate_proj_gmm_bias.shape[1]
+    gate, up = (torch.zeros(ROWS, width, dtype=torch.bfloat16) for _ in range(2))
+    if on_cuda:
+        gate, up = gate.as_subclass(CudaLike), up.as_subclass(CudaLike)
+    try:
+        layer._gptoss_glu.with_expert_bias(gate, up, gate_bias, up_bias, torch.zeros(ROWS, dtype=torch.long))
+    except ValueError:
+        return True
+    return False
+
+
+def test_the_layer_gathers_the_biases_exactly_where_the_bias_read_refuses_them(subtests, monkeypatch):
+    """One rule decides both, so the layer neither hands the kernel biases it refuses nor gathers biases it could read:
+    frozen biases in the compute dtype are read; a trainable bias needs the gather's backward for its gradient, a bias in
+    another dtype promotes the add, which the kernel's round to the compute dtype would not, and CPU and the switch
+    have no kernel."""
+    monkeypatch.setattr(fused_glu, "_FusedExpertBiasGLU", _StubKernel())
     layer = _frozen_layer()
-    assert _uses_bias_read(layer, torch.zeros(ROWS, 4).as_subclass(CudaLike))
-
-
-def test_everything_else_keeps_the_gathered_add(subtests, monkeypatch):
-    """A trainable bias needs the gather's backward for its gradient; a bias in another dtype promotes the add, which the
-    kernel's round to the compute dtype would not; CPU and the switch have no kernel to read it."""
-    layer = _frozen_layer()
-    cuda_tokens = torch.zeros(ROWS, 4).as_subclass(CudaLike)
     trainable = layer.up_proj_gmm_bias.detach().clone().requires_grad_(True)
     cases = {
-        "trainable up bias": (cuda_tokens, {"up_bias": trainable}, True),
-        "no gate bias": (cuda_tokens, {"gate_bias": None}, True),
-        "fp32 gate bias (fp32_experts)": (cuda_tokens, {"gate_bias": layer.gate_proj_gmm_bias.float()}, True),
-        "CPU tokens": (torch.zeros(ROWS, 4), {}, True),
-        "HALO_FUSED_GLU=0": (cuda_tokens, {}, False),
+        "frozen bf16 biases": (True, {}, True),
+        "trainable up bias": (True, {"up_bias": trainable}, True),
+        "no gate bias": (True, {"gate_bias": None}, True),
+        "fp32 gate bias (fp32_experts)": (True, {"gate_bias": layer.gate_proj_gmm_bias.float()}, True),
+        "CPU tokens": (False, {}, True),
+        "HALO_FUSED_GLU=0": (True, {}, False),
     }
     assert cases
-    for case, (tokens, overrides, fused_enabled) in cases.items():
+    reads = {}
+    for case, (on_cuda, overrides, fused_enabled) in cases.items():
         with subtests.test(case):
             monkeypatch.setattr(fused_glu, "_FUSED_GLU_ENABLED", fused_enabled)
-            assert not _uses_bias_read(layer, tokens, **overrides)
+            biases = {"gate_bias": layer.gate_proj_gmm_bias, "up_bias": layer.up_proj_gmm_bias, **overrides}
+            tokens = torch.zeros(ROWS, 4).as_subclass(CudaLike) if on_cuda else torch.zeros(ROWS, 4)
+            reads[case] = layer._uses_fused_bias_glu(tokens, biases["gate_bias"], biases["up_bias"], torch.bfloat16)
+            assert reads[case] != _with_expert_bias_refuses(layer, on_cuda, biases["gate_bias"], biases["up_bias"])
+    assert reads == {case: case == "frozen bf16 biases" for case in cases}, reads
 
 
 def _sorted_receive(layer: EPGptOssMoELayer) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
