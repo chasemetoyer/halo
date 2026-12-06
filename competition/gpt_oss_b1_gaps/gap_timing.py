@@ -21,6 +21,16 @@ from transformers import AutoConfig, AutoModelForCausalLM  # noqa: E402
 from halo.models.introspection.unwrapping import base_transformers_model, unwrap_framework_wrappers  # noqa: E402
 from halo.models.moe.config_fields import require_router_aux_loss_coef  # noqa: E402
 
+try:
+    from accelerate.utils import is_peft_available
+except ImportError:  # version-dependent location
+    is_peft_available = None
+
+try:
+    from halo.trainers.parallelism.grad_clipping import trainable_clip_params
+except ImportError:
+    trainable_clip_params = None
+
 REPS = 7
 WARM = 3
 
@@ -76,12 +86,7 @@ def main():
     out["base_transformers_model"] = bench(lambda: base_transformers_model(model))
     out["extract_model_from_parallel_once"] = bench(lambda: unwrap_framework_wrappers(model))
 
-    try:
-        from accelerate.utils import is_peft_available
-
-        out["is_peft_available"] = bench(is_peft_available)
-    except Exception as exc:  # pragma: no cover - version-dependent location
-        out["is_peft_available"] = f"unavailable: {exc}"
+    out["is_peft_available"] = bench(is_peft_available) if is_peft_available else "unavailable"
 
     # model.train() with the flag actually flipping, as at a step start.
     def train_cycle():
@@ -91,13 +96,11 @@ def main():
     out["model_train_cycle"] = bench(train_cycle)
 
     # Clipping's parameter filter, once over the module (as halo's clips call it) and once over a generator.
-    try:
-        from halo.trainers.parallelism.grad_clipping import trainable_clip_params
-
+    if trainable_clip_params is not None:
         out["trainable_clip_params_module"] = bench(lambda: trainable_clip_params(model))
         out["trainable_clip_params_generator"] = bench(lambda: trainable_clip_params(model.parameters()))
-    except Exception as exc:
-        out["trainable_clip_params"] = f"unavailable: {exc}"
+    else:
+        out["trainable_clip_params"] = "unavailable"
 
     out["zero_grad_set_to_none"] = bench(lambda: model.zero_grad(set_to_none=True))
 
