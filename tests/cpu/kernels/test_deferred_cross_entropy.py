@@ -95,7 +95,15 @@ def test_fake_cuda_routes_eligible_bf16_and_skips_fp32_or_kwargs(monkeypatch, pa
     labels = torch.tensor([[1, 2, 3, -100]])
     num_items = torch.tensor(3, dtype=torch.long)
 
-    out = loss_utils.ForCausalLMLoss(bf16_cuda, labels, vocab_size=11, num_items_in_batch=num_items)
+    out = loss_utils.ForCausalLMLoss(
+        bf16_cuda,
+        labels,
+        vocab_size=11,
+        num_items_in_batch=num_items,
+        skip_logits=True,
+        return_token_accuracy=True,
+        use_token_scaling=False,
+    )
     assert seen == [((4, 11), torch.bfloat16, (4,), -100, "sum")]
     assert out.dtype == torch.float32
 

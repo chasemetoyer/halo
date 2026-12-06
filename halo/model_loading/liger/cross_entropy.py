@@ -26,6 +26,7 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 _TORCH_FOR_CAUSAL_LM_LOSS = loss_utils.ForCausalLMLoss
+_DEFERRED_UNSUPPORTED_KWARGS = frozenset({"weight", "label_smoothing", "softcap", "lse_square_scale", "reduction"})
 
 
 @functools.lru_cache(maxsize=1)
@@ -101,11 +102,13 @@ def deferred_for_causal_lm_loss(
 ) -> torch.Tensor:
     """Drop-in ``transformers.loss.loss_utils.ForCausalLMLoss`` that runs Liger-equivalent fp32 cross-entropy
     directly from CUDA bfloat16 logits when eligible, skipping the ``[N, V]`` fp32 copy and cast-back."""
+    # Model forwards pass unused Trainer kwargs (e.g. skip_logits, return_token_accuracy) which fixed_cross_entropy
+    # ignores; only fall back if an explicit CE option is supplied in kwargs.
     if (
         loss_utils.nn is not _LOSS_UTILS_NN
         or not logits.is_cuda
         or logits.dtype != torch.bfloat16
-        or kwargs
+        or bool(_DEFERRED_UNSUPPORTED_KWARGS.intersection(kwargs))
         or logits.ndim < 2
         or logits.shape[-1] != vocab_size
         or logits.stride(-1) != 1
