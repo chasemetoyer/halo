@@ -30,9 +30,11 @@ from halo.kernels.moe_permute import MoEExpertBiasGather
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.models import TINY_GPTOSS_CONFIG
 
-HIDDEN, INTERMEDIATE, EXPERTS, TOP_K = 2880, 2880, 32, 4
+HIDDEN, INTERMEDIATE, EXPERTS, TOP_K, LAYERS = 2880, 2880, 32, 4, 24
 WEIGHT_STD, BIAS_STD = 0.02, 0.5
 ROUTINGS = ("balanced", "skewed")
+EXPECTED_GATHERS = {"stock": 3, "bias": 1, "cand": 0}
+MIN_8K_PROJECTED_GAIN_MS = 5.0
 
 
 def build_layer() -> EPGptOssMoELayer:
@@ -105,7 +107,7 @@ def check_correctness(layer: EPGptOssMoELayer, case: dict) -> dict:
         with arm_mode(arm), patch.object(MoEExpertBiasGather, "apply", wraps=MoEExpertBiasGather.apply) as gathers:
             out, dh, dg = run_once(layer, case, backward=True)
             results[arm] = {"out": out, "d_hidden": dh, "d_gate": dg, "gathers": gathers.call_count}
-    report = {}
+    report: dict = {"gathers": {arm: results[arm]["gathers"] for arm in ("stock", "bias", "cand")}}
     for base_arm in ("stock", "bias"):
         comp = {}
         for tensor_name in ("out", "d_hidden", "d_gate"):
@@ -117,8 +119,21 @@ def check_correctness(layer: EPGptOssMoELayer, case: dict) -> dict:
                 "max_abs_diff": float((got.float() - want.float()).abs().max().item()) if differ.any() else 0.0,
             }
         report[f"cand_vs_{base_arm}"] = comp
-    report["gathers"] = {arm: results[arm]["gathers"] for arm in ("stock", "bias", "cand")}
+    report["passed"] = report["gathers"] == EXPECTED_GATHERS and all(
+        report[f"cand_vs_{base_arm}"][tensor]["mismatches"] == 0
+        for base_arm in ("stock", "bias")
+        for tensor in ("out", "d_hidden", "d_gate")
+    )
     return report
+
+
+def _bootstrap_ci95(diffs: list[float], resamples: int = 2000) -> list[float]:
+    rng = torch.Generator().manual_seed(0)
+    t_diffs = torch.tensor(diffs)
+    boots = sorted(
+        float(t_diffs[torch.randint(0, len(diffs), (len(diffs),), generator=rng)].median()) for _ in range(resamples)
+    )
+    return [round(boots[int(0.025 * resamples)], 4), round(boots[int(0.975 * resamples)], 4)]
 
 
 def time_pair(layer: EPGptOssMoELayer, case: dict, arm_a: str, arm_b: str, blocks: int, iters: int) -> dict:
@@ -156,19 +171,28 @@ def time_pair(layer: EPGptOssMoELayer, case: dict, arm_a: str, arm_b: str, block
         diffs = [a - b for a, b in zip(a_vals, b_vals, strict=True)]
         med_a, med_b = statistics.median(a_vals), statistics.median(b_vals)
         med_diff = statistics.median(diffs)
-        rng = torch.Generator().manual_seed(0)
-        t_diffs = torch.tensor(diffs)
-        boots = sorted(
-            float(t_diffs[torch.randint(0, len(diffs), (len(diffs),), generator=rng)].median()) for _ in range(2000)
-        )
         summary[phase] = {
             f"{arm_a}_ms": round(med_a, 4),
             f"{arm_b}_ms": round(med_b, 4),
             "saved_ms_per_call": round(med_diff, 4),
             "saved_pct": round(100.0 * med_diff / med_a, 2),
-            "ci95_ms": [round(boots[50], 4), round(boots[1949], 4)],
-            "projected_step_24x_ms": round(24.0 * med_diff, 2),
+            "ci95_ms": _bootstrap_ci95(diffs),
         }
+    # Bootstrap the per-block sum of phase deltas (fwd_bwd + no_grad) x 24 layers.
+    step_diffs = [
+        LAYERS * ((a_fb - b_fb) + (a_ng - b_ng))
+        for a_fb, b_fb, a_ng, b_ng in zip(
+            times[arm_a]["fwd_bwd"],
+            times[arm_b]["fwd_bwd"],
+            times[arm_a]["no_grad"],
+            times[arm_b]["no_grad"],
+            strict=True,
+        )
+    ]
+    summary["projected_step_24x"] = {
+        "saved_ms": round(statistics.median(step_diffs), 2),
+        "ci95_ms": _bootstrap_ci95(step_diffs),
+    }
     return summary
 
 
@@ -178,10 +202,16 @@ def main() -> None:
     parser.add_argument("--tokens", type=int, nargs="+", default=[8192, 2048])
     parser.add_argument("--blocks", type=int, default=30)
     parser.add_argument("--iters", type=int, default=15)
+    parser.add_argument("--revision", default="432f6649")
     args = parser.parse_args()
 
     layer = build_layer()
-    out: dict = {"cases": {}}
+    out: dict = {
+        "control_mode": f"path toggles on single commit ({args.revision})",
+        "expected_gathers": EXPECTED_GATHERS,
+        "cases": {},
+    }
+    prepared = []
     for tokens in args.tokens:
         for routing in ROUTINGS:
             name = f"{tokens}-{routing}"
@@ -192,21 +222,33 @@ def main() -> None:
                     with torch.no_grad():
                         run_once(layer, case, backward=False)
             torch.cuda.synchronize()
-
             corr = check_correctness(layer, case)
-            vs_bias = time_pair(layer, case, "bias", "cand", args.blocks, args.iters)
-            vs_stock = time_pair(layer, case, "stock", "cand", args.blocks, args.iters)
-            out["cases"][name] = {"correctness": corr, "cand_vs_bias": vs_bias, "cand_vs_stock": vs_stock}
-            print(  # noqa: T201
-                f"{name}: gathers={corr['gathers']} "
-                f"vs_bias(fwd_bwd={vs_bias['fwd_bwd']['saved_ms_per_call']:+.4f} ms/call, "
-                f"no_grad={vs_bias['no_grad']['saved_ms_per_call']:+.4f} ms/call, "
-                f"proj_step={24 * (vs_bias['fwd_bwd']['saved_ms_per_call'] + vs_bias['no_grad']['saved_ms_per_call']):+.2f} ms) "
-                f"vs_stock(proj_step={24 * (vs_stock['fwd_bwd']['saved_ms_per_call'] + vs_stock['no_grad']['saved_ms_per_call']):+.2f} ms)",
-                flush=True,
-            )
+            out["cases"][name] = {"correctness": corr}
+            if not corr["passed"]:
+                out["decision"] = {"verdict": "STOP", "reason": f"correctness/gather gate failed on {name}"}
+                Path(args.output).write_text(json.dumps(out, indent=2))
+                raise SystemExit(f"Correctness/gather gate failed on {name}: {corr}")
+            prepared.append((name, case))
 
+    for name, case in prepared:
+        vs_bias = time_pair(layer, case, "bias", "cand", args.blocks, args.iters)
+        vs_stock = time_pair(layer, case, "stock", "cand", args.blocks, args.iters)
+        out["cases"][name]["cand_vs_bias"] = vs_bias
+        out["cases"][name]["cand_vs_stock"] = vs_stock
+        pb = vs_bias["projected_step_24x"]
+        ps = vs_stock["projected_step_24x"]
+        print(  # noqa: T201
+            f"{name}: gathers={out['cases'][name]['correctness']['gathers']} "
+            f"vs_bias={pb['saved_ms']:+.2f} ms [95% CI {pb['ci95_ms'][0]:+.2f}, {pb['ci95_ms'][1]:+.2f}] "
+            f"vs_stock={ps['saved_ms']:+.2f} ms [95% CI {ps['ci95_ms'][0]:+.2f}, {ps['ci95_ms'][1]:+.2f}]",
+            flush=True,
+        )
+
+    primary = out["cases"].get("8192-balanced", {}).get("cand_vs_bias", {}).get("projected_step_24x")
+    advance = primary is not None and primary["saved_ms"] >= MIN_8K_PROJECTED_GAIN_MS and primary["ci95_ms"][0] > 0.0
+    out["decision"] = {"verdict": "ADVANCE" if advance else "STOP", "primary_8192_balanced_vs_bias": primary}
     Path(args.output).write_text(json.dumps(out, indent=2))
+    print(f"decision: {out['decision']}", flush=True)  # noqa: T201
 
 
 if __name__ == "__main__":
