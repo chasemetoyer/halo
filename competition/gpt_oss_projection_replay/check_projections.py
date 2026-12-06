@@ -9,53 +9,8 @@ from peft import LoraConfig, inject_adapter_in_model
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
-
-
-class ReplayedLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, weight, kept):
-        ctx.save_for_backward(weight)
-        return kept
-
-    @staticmethod
-    def backward(ctx, grad):
-        (weight,) = ctx.saved_tensors
-        dx = torch.mm(grad.reshape(-1, weight.shape[0]), weight)
-        return dx.reshape(*grad.shape[:-1], weight.shape[1]), None, None
-
-
-def install_replay(module, counts):
-    original = module.forward
-
-    @functools.wraps(original)
-    def forward(x):
-        scope = active_recompute_scope()
-        if (
-            scope is None
-            or not scope.grad_enabled
-            or not module.training
-            or not x.is_cuda
-            or x.dtype != torch.bfloat16
-            or module.weight.dtype != x.dtype
-            or module.weight.requires_grad
-            or (module.bias is not None and module.bias.requires_grad)
-        ):
-            return original(x)
-        if scope.is_recompute:
-            slot = scope.find_slot(module, "projection")
-            if slot is None:
-                return original(x)
-            counts[1] += 1
-            return ReplayedLinear.apply(x, module.weight, slot.pop("output"))
-        if torch.is_grad_enabled():
-            return original(x)
-        output = original(x)
-        scope.slot(module, "projection")["output"] = output
-        counts[0] += 1
-        return output
-
-    return forward
+from halo.models.attention.gpt_oss_projection_replay import install_projection_replay
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 
 
 def check(tokens):
@@ -70,9 +25,10 @@ def check(tokens):
     )
     holder.bfloat16()
     bases = [getattr(holder, name).base_layer for name in shapes]
-    counts = [0, 0]
     originals = [m.forward for m in bases]
-    replay = [install_replay(m, counts) for m in bases]
+    for base in bases:
+        install_projection_replay(base)
+    replay = [m.forward for m in bases]
     x0 = torch.randn(1, tokens, 2880, device="cuda", dtype=torch.bfloat16)
     cotangents = [torch.randn(1, tokens, w, device="cuda", dtype=torch.bfloat16) for w in (4096, 2880, 512, 512)]
     scoped = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))
@@ -92,7 +48,7 @@ def check(tokens):
 
     stock = [t.detach().clone() for t in step(False)]
     candidate = step(True)
-    assert counts == [4, 4] and len(stock) == 13
+    assert all(m._halo_projection_counts == [1, 1] for m in bases) and len(stock) == 13
     for a, b in zip(stock, candidate, strict=True):
         assert torch.isfinite(a).all() and a.count_nonzero() > 0
         assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
