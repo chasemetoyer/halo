@@ -13,9 +13,10 @@ _LOG2_E = tl.constexpr(1.4426950408889634)
 _MAX_FUSED_SIZE = 32768
 
 
-def _ce_num_warps(device: torch.device) -> int:
-    # Matches Liger 0.8.4's 16-bit warp choice: 8 on Blackwell (sm_100+), 32 on Hopper and earlier.
-    return 8 if torch.cuda.get_device_capability(device)[0] >= 10 else 32
+# Liger scores the fp32 copy ``ForCausalLMLoss`` makes, whose warp count is 32 on every arch (8 only for 16-bit input).
+_CE_NUM_WARPS = 32
+# Liger's fp32 loads give ``tl.sum`` four contiguous elements per thread; a bf16 load gives eight and reorders the sum.
+_FP32_LOAD_RUN = 4
 
 
 @triton.jit
@@ -33,6 +34,7 @@ def _deferred_ce_fwd_kernel(
     REDUCTION_MEAN: tl.constexpr,
     SAVE_STATS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    RUN: tl.constexpr,
 ):
     program_id = tl.program_id(0).to(tl.int64)
     y = tl.load(Y_ptr + program_id * Y_stride)
@@ -47,7 +49,7 @@ def _deferred_ce_fwd_kernel(
     m = float("-inf")
     d = 0.0
     for i in range(0, n_cols, BLOCK_SIZE):
-        X_offsets = i + tl.arange(0, BLOCK_SIZE)
+        X_offsets = tl.max_contiguous(tl.multiple_of(i + tl.arange(0, BLOCK_SIZE), RUN), RUN)
         X_block = tl.load(X_ptr + X_offsets, mask=X_offsets < n_cols, other=float("-inf")).cast(tl.float32)
         block_max = tl.max(X_block)
         m_new = tl.maximum(m, block_max)
@@ -158,7 +160,7 @@ class DeferredCrossEntropyFunction(torch.autograd.Function):
             return loss
 
         block_size = min(_MAX_FUSED_SIZE, triton.next_power_of_2(n_cols))
-        num_warps = _ce_num_warps(logits.device)
+        num_warps = _CE_NUM_WARPS
         loss_1d = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
         if requires_grad:
             m_buf = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
@@ -180,6 +182,7 @@ class DeferredCrossEntropyFunction(torch.autograd.Function):
             REDUCTION_MEAN=reduction_mean,
             SAVE_STATS=requires_grad,
             BLOCK_SIZE=block_size,
+            RUN=min(_FP32_LOAD_RUN, block_size),
             num_warps=num_warps,
         )
 
