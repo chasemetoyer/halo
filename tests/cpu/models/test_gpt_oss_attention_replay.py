@@ -2,6 +2,7 @@
 
 import weakref
 
+import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
@@ -54,3 +55,7 @@ def test_unscoped_cpu_call_creates_no_frames(monkeypatch):
     install_full_attention_replay(module)
     assert torch.equal(module(x), stock)
     assert attention_replay_stats(module)[""] == {"captured": 0, "replayed": 0, "bytes": 0}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
