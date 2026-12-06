@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
+from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin, gemm_replay_counts
 from halo.env import env_pinned
 from halo.kernels.grouped_mm import grouped_mm
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -44,10 +44,15 @@ class _ExpertLayer(nn.Module):
         return x + self._expert_base_proj(hidden, "down", offs, torch.bfloat16)
 
 
-def _train_step(fraction: str) -> tuple[list[str], dict[str, torch.Tensor]]:
+def _train_step(fraction: str, expert_dtype=torch.bfloat16, trainable_experts=False):
+    """The step's base GEMM calls by grad mode and its gradients."""
     torch.manual_seed(0)
     calls: list[str] = []
     layers = [_ExpertLayer(calls) for _ in range(LAYERS)]
+    for layer in layers:
+        for name in ("up", "down"):
+            weight = getattr(layer, name)
+            setattr(layer, name, nn.Parameter(weight.data.to(expert_dtype), trainable_experts))
     x = torch.randn(sum(COUNTS), HIDDEN, device=DEV, dtype=torch.bfloat16, requires_grad=True)
     offs = torch.cumsum(torch.tensor(COUNTS, device=DEV), 0).to(torch.int32)
     run = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))
@@ -58,7 +63,7 @@ def _train_step(fraction: str) -> tuple[list[str], dict[str, torch.Tensor]]:
         hidden.float().square().sum().backward()
     grads = {"x": x.grad}
     for index, layer in enumerate(layers):
-        grads |= {f"{index}.{name}": param.grad for name, param in layer.inp.named_parameters()}
+        grads |= {f"{index}.{name}": param.grad for name, param in layer.named_parameters() if param.requires_grad}
     return calls, grads
 
 
@@ -70,7 +75,10 @@ def _assert_bitwise(grads, reference):
 
 def test_the_recompute_replays_every_base_gemm_bitwise():
     stock_calls, stock = _train_step("0")
+    before = gemm_replay_counts()
     calls, grads = _train_step("0.5")
+    after = gemm_replay_counts()
+    assert {key: after[key] - before[key] for key in after} == {"kept": 2 * LAYERS, "replayed": 2 * LAYERS}
     assert stock_calls == ["no_grad", "no_grad"] * LAYERS + ["grad", "grad"] * LAYERS, stock_calls
     assert calls == ["no_grad", "no_grad"] * LAYERS, f"the recompute still ran base GEMMs: {calls}"
     _assert_bitwise(grads, stock)
@@ -81,6 +89,14 @@ def test_past_the_memory_budget_the_recompute_runs_the_gemm():
     calls, grads = _train_step("0.000001")
     assert calls == stock_calls, calls
     _assert_bitwise(grads, stock)
+
+
+def test_trainable_or_non_bf16_experts_never_replay():
+    for dtype, trainable in ((torch.bfloat16, True), (torch.float32, False)):
+        stock_calls, stock = _train_step("0", dtype, trainable)
+        calls, grads = _train_step("0.5", dtype, trainable)
+        assert calls == stock_calls, (dtype, trainable, calls)
+        _assert_bitwise(grads, stock)
 
 
 def test_a_non_reentrant_checkpoint_keeps_nothing():
@@ -105,6 +121,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "past_the_budget_the_recompute_runs_the_gemm", test_past_the_memory_budget_the_recompute_runs_the_gemm
     )
+    record_check(checks, "trainable_or_non_bf16_experts_never_replay", test_trainable_or_non_bf16_experts_never_replay)
     record_check(checks, "non_reentrant_checkpoint_keeps_nothing", test_a_non_reentrant_checkpoint_keeps_nothing)
     return {"checks": checks}
 

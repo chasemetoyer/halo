@@ -30,13 +30,30 @@ logger = logging.getLogger(__name__)
 _WARMUP_TOKENS = 16
 
 
+# Base expert GEMM products kept by a first pass and replayed by its recompute, since process start.
+_gemm_replay_counts = {"kept": 0, "replayed": 0}
+
+
+def gemm_replay_counts() -> dict[str, int]:
+    """Base expert GEMM products the reentrant checkpoint kept and replayed so far in this process."""
+    return dict(_gemm_replay_counts)
+
+
+def _replays_base_gemm(base: torch.Tensor, weight: torch.Tensor, x: torch.Tensor) -> bool:
+    """Whether a base projection may replay: a frozen bf16 weight computing in bf16 on CUDA, with the replay's memory
+    share set."""
+    return (
+        not base.requires_grad
+        and base.dtype == weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and moe_gemm_replay_memory_fraction() > 0
+    )
+
+
 def _fits_gemm_replay_budget(output: torch.Tensor) -> bool:
     """Whether the device's allocated total, ``output`` included, sits within the replay's share of its memory."""
-    fraction = moe_gemm_replay_memory_fraction()
-    if fraction == 0 or not output.is_cuda:
-        return fraction > 0
     total = torch.cuda.get_device_properties(output.device).total_memory
-    return torch.cuda.memory_allocated(output.device) <= fraction * total
+    return torch.cuda.memory_allocated(output.device) <= moe_gemm_replay_memory_fraction() * total
 
 
 class EPExpertComputeMixin:
@@ -324,13 +341,16 @@ class EPExpertComputeMixin:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it. A
         reentrant checkpoint's no-grad first pass keeps the product while the device has room, and its recompute
         replays it into the graph instead of running the GEMM again."""
-        weight = getattr(self, weight_attr).to(out_dtype)
+        base = getattr(self, weight_attr)
+        weight = base.to(out_dtype)
         scope = active_recompute_scope()
-        if scope is None or not scope.grad_enabled or (self._lowp is not None and self._lowp.enabled):
+        lowp = self._lowp is not None and self._lowp.enabled
+        if scope is None or not scope.grad_enabled or lowp or not _replays_base_gemm(base, weight, x):
             return self._grouped_mm(x, weight, offs=offs)
         if scope.is_recompute:
             slot = scope.find_slot(self, f"gemm_replay:{weight_attr}")
             if slot is not None and "output" in slot:
+                _gemm_replay_counts["replayed"] += 1
                 return replayed_grouped_mm(x, weight, slot.pop("output"), offs=offs)
             return self._grouped_mm(x, weight, offs=offs)
         out = self._grouped_mm(x, weight, offs=offs)
@@ -339,6 +359,7 @@ class EPExpertComputeMixin:
             slot = scope.slot(self, f"gemm_replay:{weight_attr}")
             if _fits_gemm_replay_budget(out):
                 slot["output"] = out
+                _gemm_replay_counts["kept"] += 1
         return out
 
     def _grouped_mm(
