@@ -121,14 +121,14 @@ def patch_flex_dispatch():
     hf_flex.compile_friendly_flex_attention = dispatch
 
 
-def install_full_attention_replay(attention):
+def install_full_attention_replay(module):
     """Install on one live-sink full-attention module at model setup."""
-    original = attention.forward
+    original = module.forward
     if getattr(original, "_halo_attention_replay", False):
         return
-    attention._halo_attention_capture_count = 0
-    attention._halo_attention_replay_count = 0
-    attention._halo_attention_replay_bytes = 0
+    module._halo_attention_capture_count = 0
+    module._halo_attention_replay_count = 0
+    module._halo_attention_replay_bytes = 0
     patch_flex_dispatch()
 
     @functools.wraps(original)
@@ -137,32 +137,32 @@ def install_full_attention_replay(attention):
         if (
             scope is None
             or not scope.grad_enabled
-            or not attention.training
-            or attention.sinks.requires_grad
+            or not module.training
+            or module.sinks.requires_grad
             or hidden_states.dtype != torch.bfloat16
             or not hidden_states.is_cuda
             or kwargs.get("cache") is not None
             or kwargs.get("past_key_values") is not None
             or len(args) > 2
-            or attention.attention_dropout != 0.0
+            or module.attention_dropout != 0.0
             or (not scope.is_recompute and torch.is_grad_enabled())
         ):
             return original(hidden_states, *args, **kwargs)
         if scope.is_recompute:
-            slot = scope.find_slot(attention, "full_attention")
+            slot = scope.find_slot(module, "full_attention")
             if slot is None:
                 return original(hidden_states, *args, **kwargs)
         else:
-            slot = scope.slot(attention, "full_attention")
+            slot = scope.slot(module, "full_attention")
             slot["frame"] = AttentionFrame()
-        token = _active_frame.set((slot["frame"], scope.is_recompute, attention))
+        token = _active_frame.set((slot["frame"], scope.is_recompute, module))
         try:
             return original(hidden_states, *args, **kwargs)
         finally:
             _active_frame.reset(token)
 
     forward._halo_attention_replay = True
-    attention.forward = forward
+    module.forward = forward
 
 
 def attention_replay_stats(model):
