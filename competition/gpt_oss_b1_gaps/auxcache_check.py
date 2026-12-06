@@ -84,6 +84,8 @@ def main():
     finally:
         sft_mod.base_transformers_model = original
 
+    trainer.compute_loss_func = None
+
     # A re-prepared (different-object) wrapper must miss the cache and still read the config, not a stale value.
     class Wrapper(torch.nn.Module):
         """Mimics an accelerate re-wrap: a new object holding the model under ``module``."""
@@ -104,7 +106,6 @@ def main():
         trainer._weigh_router_aux_loss(model, loss, outputs, None) is loss
     )
 
-    trainer.compute_loss_func = None
     report["cold_call_ms"] = bench(
         lambda: require_router_aux_loss_coef(base_transformers_model(model).config), reps=7, warm=1
     )
