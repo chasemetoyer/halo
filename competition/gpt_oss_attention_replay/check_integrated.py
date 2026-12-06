@@ -35,10 +35,12 @@ def check(tokens):
 
     stock = trial()
     install_full_attention_replay(module)
-    with patch.object(AttentionFrame, "capture", autospec=True, side_effect=AttentionFrame.capture) as capture:
-        with patch.object(AttentionFrame, "replay", autospec=True, side_effect=AttentionFrame.replay) as replay:
-            candidate = trial()
-            assert (capture.call_count, replay.call_count) == (1, 1)
+    with (
+        patch.object(AttentionFrame, "capture", autospec=True, side_effect=AttentionFrame.capture) as capture,
+        patch.object(AttentionFrame, "replay", autospec=True, side_effect=AttentionFrame.replay) as replay,
+    ):
+        candidate = trial()
+        assert (capture.call_count, replay.call_count) == (1, 1)
     for a, b in zip(stock, candidate, strict=True):
         assert torch.isfinite(a).all() and torch.equal(
             a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
