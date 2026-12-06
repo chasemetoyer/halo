@@ -48,7 +48,7 @@ def main():
     from halo.models.introspection.unwrapping import base_transformers_model
     from halo.models.moe.config_fields import require_router_aux_loss_coef
 
-    trainer = sft_mod.SFTTrainer.__new__(sft_mod.SFTTrainer)
+    trainer = sft_mod.DistributedSFTTrainer.__new__(sft_mod.DistributedSFTTrainer)
     trainer.label_smoother = None
     trainer.compute_loss_func = None
     trainer.current_gradient_accumulation_steps = 1
