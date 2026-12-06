@@ -130,7 +130,12 @@ class _CountingSort(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        keep: dict | None = None,
     ):
         n_rows, top_k = experts.shape
         device = experts.device
@@ -171,31 +176,52 @@ class _CountingSort(torch.autograd.Function):
             LANE_BITS=_LANE_BITS,
             **block,
         )
+        outputs = (sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map)
+        if keep is not None:
+            keep["outputs"], keep["dest"] = outputs, dest
+        return _CountingSort._attach(ctx, weights, dest, outputs)
+
+    @staticmethod
+    def _attach(ctx, weights: torch.Tensor, dest: torch.Tensor, outputs: tuple[torch.Tensor, ...]):
+        sorted_token_idx, _, sorted_expert_ids, offs, inv_map = outputs
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
         # The integer outputs take no gradient; materialized, each would cost a zero-fill in every backward.
         ctx.set_materialize_grads(False)
-        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
+        return outputs
 
     @staticmethod
     def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
         if sorted_weights_grad is None:
-            return None, None, None, None
+            return None, None, None, None, None
         (dest,) = ctx.saved_tensors
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None
+        return grad.view(ctx.weights_shape), None, None, None, None
+
+
+class _ReplayedCountingSort(_CountingSort):
+    """The sort a first pass already ran, its outputs and placement handed over in ``kept``: returns them and
+    differentiates as :class:`_CountingSort` does, from the same saved placement."""
+
+    @staticmethod
+    def forward(ctx, weights, experts, num_local_experts, counts, kept: dict):
+        return _CountingSort._attach(ctx, weights, kept["dest"], kept["outputs"])
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
 # that change every step.
 @torch.compiler.disable
 def _counting_sort(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    keep: dict | None = None,
 ):
-    return _CountingSort.apply(weights, experts, num_local_experts, counts)
+    return _CountingSort.apply(weights, experts, num_local_experts, counts, keep)
 
 
 def _argsort_routing(
@@ -228,19 +254,33 @@ def _argsort_routing(
 
 
 def sort_routing_by_expert(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    keep: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
     ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
     local; a size that disagrees with the ids trips a device-side assert. On CUDA nothing is read back and the kernels
     take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort picks kernels
     by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the pinned pool. Both
-    paths return the same integers in the same order."""
+    paths return the same integers in the same order. A ``keep`` dict receives the CUDA sort's outputs and
+    placement for :func:`replayed_sort_routing`; the CPU path fills nothing."""
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:
-        return _counting_sort(experts, weights, num_local_experts, counts)
+        return _counting_sort(experts, weights, num_local_experts, counts, keep)
     return _argsort_routing(experts, weights, num_local_experts, counts)
+
+
+def replayed_sort_routing(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, kept: dict
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """What :func:`sort_routing_by_expert` returned to the pass that filled ``kept``, attached to ``weights`` with the
+    stock backward, so a checkpoint recompute runs no sort kernel."""
+    return _ReplayedCountingSort.apply(weights, experts, num_local_experts, None, kept)
 
 
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
