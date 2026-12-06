@@ -34,7 +34,9 @@ def _require_cuda():
 
 
 def _uint8_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return bool(torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)))
+    return bool(
+        torch.equal(a.contiguous().reshape(-1).view(torch.uint8), b.contiguous().reshape(-1).view(torch.uint8))
+    )
 
 
 def _stock_causal_lm_loss(
@@ -168,12 +170,13 @@ def test_warmup_compiles_once():
     x_warm = torch.randn((4, vocab), dtype=torch.bfloat16, device=device, requires_grad=True)
     y_warm = torch.tensor([0, 1, -100, 5], dtype=torch.long, device=device)
 
-    before_fwd = len(_deferred_ce_fwd_kernel.cache[device.index])
-    before_bwd = len(_deferred_ce_bwd_kernel.cache[device.index])
+    index = torch.cuda.current_device()
+    before_fwd = len(_deferred_ce_fwd_kernel.device_caches[index][0])
+    before_bwd = len(_deferred_ce_bwd_kernel.device_caches[index][0])
     loss = deferred_cross_entropy(x_warm, y_warm, reduction="sum")
     loss.backward()
-    assert len(_deferred_ce_fwd_kernel.cache[device.index]) == before_fwd
-    assert len(_deferred_ce_bwd_kernel.cache[device.index]) == before_bwd
+    assert len(_deferred_ce_fwd_kernel.device_caches[index][0]) == before_fwd
+    assert len(_deferred_ce_bwd_kernel.device_caches[index][0]) == before_bwd
 
 
 @gpu_test_main(exact_world_size=1, prefix="deferred_cross_entropy", partial_state=False)

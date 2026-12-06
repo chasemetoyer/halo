@@ -28,7 +28,9 @@ WARMUP_BLOCKS = 4
 
 
 def _uint8_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return bool(torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)))
+    return bool(
+        torch.equal(a.contiguous().reshape(-1).view(torch.uint8), b.contiguous().reshape(-1).view(torch.uint8))
+    )
 
 
 def _bootstrap_ci95(diffs: list[float], n_boot: int = 2000) -> list[float]:
