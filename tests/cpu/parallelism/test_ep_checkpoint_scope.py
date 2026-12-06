@@ -86,6 +86,28 @@ def test_recompute_beyond_the_forwards_calls_raises():
             scope.slot(owner, "dispatch")
 
 
+def test_find_slot_replays_the_first_pass_in_call_order():
+    owner, scope = _Owner(), RecomputeScope()
+    with scope:
+        scope.slot(owner, "gemm")["v"] = "call-1"
+        scope.slot(owner, "gemm")["v"] = "call-2"
+    with scope:
+        assert scope.find_slot(owner, "gemm")["v"] == "call-1"
+        assert scope.find_slot(owner, "gemm")["v"] == "call-2"
+        assert scope.find_slot(owner, "gemm") is None
+
+
+def test_find_slot_misses_a_call_the_first_pass_never_made_and_keeps_the_cursor():
+    # A non-reentrant first pass runs grad-enabled and keeps nothing, so its recompute must find no slot, not raise.
+    owner, scope = _Owner(), RecomputeScope()
+    with scope:
+        scope.slot(owner, "dispatch")["v"] = 1
+    with scope:
+        assert scope.find_slot(owner, "gemm") is None
+        assert scope.find_slot(owner, "gemm") is None
+        assert scope.slot(owner, "dispatch")["v"] == 1
+
+
 def test_nested_scopes_resolve_to_the_innermost():
     outer, inner = RecomputeScope(), RecomputeScope()
     with outer:
