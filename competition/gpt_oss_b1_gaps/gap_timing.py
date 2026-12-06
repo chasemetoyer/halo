@@ -15,6 +15,11 @@ import time
 sys.path.insert(0, "/workspace")
 
 import torch  # noqa: E402
+from peft import LoraConfig, get_peft_model  # noqa: E402
+from transformers import AutoConfig, AutoModelForCausalLM  # noqa: E402
+
+from halo.models.introspection.unwrapping import base_transformers_model, unwrap_framework_wrappers  # noqa: E402
+from halo.models.moe.config_fields import require_router_aux_loss_coef  # noqa: E402
 
 REPS = 7
 WARM = 3
@@ -37,15 +42,11 @@ def bench(fn, reps=REPS, warm=WARM):
 
 def main():
     t0 = time.perf_counter()
-    from transformers import AutoConfig, AutoModelForCausalLM
-
     cfg = AutoConfig.from_pretrained(
         "unsloth/gpt-oss-20b-BF16", revision="cc89b3e7fd423253264883a80a4fa5abc619649f"
     )
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
-    from peft import LoraConfig, get_peft_model
-
     lora = LoraConfig(
         r=64,
         lora_alpha=128,
@@ -59,9 +60,6 @@ def main():
     n_modules = sum(1 for _ in model.modules())
     n_params = sum(1 for _ in model.parameters())
     n_trainable = sum(1 for p in model.parameters() if p.requires_grad)
-
-    from halo.models.introspection.unwrapping import base_transformers_model, unwrap_framework_wrappers
-    from halo.models.moe.config_fields import require_router_aux_loss_coef
 
     out = {
         "torch": torch.__version__,
@@ -103,7 +101,7 @@ def main():
 
     out["zero_grad_set_to_none"] = bench(lambda: model.zero_grad(set_to_none=True))
 
-    print(json.dumps(out, indent=2))
+    print(json.dumps(out, indent=2))  # noqa: T201 - stdout is what the job reports
 
 
 if __name__ == "__main__":

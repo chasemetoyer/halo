@@ -16,6 +16,12 @@ from types import SimpleNamespace
 sys.path.insert(0, "/workspace")
 
 import torch  # noqa: E402
+from peft import LoraConfig, get_peft_model  # noqa: E402
+from transformers import AutoConfig, AutoModelForCausalLM  # noqa: E402
+
+import halo.trainers.sft as sft_mod  # noqa: E402
+from halo.models.introspection.unwrapping import base_transformers_model  # noqa: E402
+from halo.models.moe.config_fields import require_router_aux_loss_coef  # noqa: E402
 
 
 def bench(fn, reps=21, warm=3):
@@ -30,23 +36,15 @@ def bench(fn, reps=21, warm=3):
 
 
 def main():
-    from transformers import AutoConfig, AutoModelForCausalLM
-
     cfg = AutoConfig.from_pretrained(
         "unsloth/gpt-oss-20b-BF16", revision="cc89b3e7fd423253264883a80a4fa5abc619649f"
     )
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager")
-    from peft import LoraConfig, get_peft_model
-
     model = get_peft_model(
         model,
         LoraConfig(r=64, lora_alpha=128, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]),
     )
-
-    import halo.trainers.sft as sft_mod
-    from halo.models.introspection.unwrapping import base_transformers_model
-    from halo.models.moe.config_fields import require_router_aux_loss_coef
 
     trainer = sft_mod.DistributedSFTTrainer.__new__(sft_mod.DistributedSFTTrainer)
     trainer.label_smoother = None
@@ -112,7 +110,7 @@ def main():
     report["warm_weigh_call_ms"] = bench(lambda: trainer._weigh_router_aux_loss(model, loss, outputs, 8))
     report["coef"] = coef
 
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))  # noqa: T201 - stdout is what the job reports
     if not all(report["checks"].values()):
         sys.exit(1)
 

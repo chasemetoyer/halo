@@ -7,6 +7,7 @@ from accelerate import Accelerator
 from datasets import Dataset
 from trl import SFTConfig
 
+import halo.trainers.sft as sft
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.offline_grpo import make_offline_tokenizer
@@ -123,8 +124,6 @@ def test_an_eval_batch_adds_the_aux_loss_at_its_coefficient(tmp_path, processes,
 def test_the_router_aux_coef_is_read_once_per_model_identity(tmp_path, monkeypatch):
     """A per-micro-batch unwrap walked the whole module tree three times a call. A re-wrapped (new-identity) model
     must miss the cache and re-read, and the cached value must keep the step loss unchanged."""
-    import halo.trainers.sft as sft
-
     trainer = _trainer(tmp_path, 1, monkeypatch)
     row = _row(trainer)
     count = torch.tensor(int((row["labels"][:, 1:] != LABEL_IGNORE_INDEX).sum()))
