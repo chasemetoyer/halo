@@ -125,3 +125,7 @@ def test_fake_cuda_routes_eligible_bf16_and_skips_fp32_or_kwargs(monkeypatch, pa
 def test_warmup_is_noop_on_cpu():
     warm_deferred_cross_entropy_kernels(128, torch.device("cpu"))
     assert callable(_TORCH_FOR_CAUSAL_LM_LOSS)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

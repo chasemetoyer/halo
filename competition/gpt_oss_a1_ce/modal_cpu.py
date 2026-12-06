@@ -61,9 +61,15 @@ def run_cpu_gate() -> str:
             "tests/cpu/model_loading/test_liger_upstream_delegation.py",
             "tests/cpu/model_loading/test_liger_head_transform.py",
             "tests/cpu/model_loading/test_liger_cpu_cross_entropy.py",
-            "tests/cpu/conventions/",
-            "-k",
-            "not test_routing_pinned_on_its_own_picks_changes_nothing",
+            "tests/cpu/conventions/test_gpu_harness_conventions.py",
+            "tests/cpu/conventions/test_test_conventions.py",
+            "tests/cpu/conventions/test_import_layering.py",
+            "tests/cpu/conventions/test_module_docstring_length.py",
+            "tests/cpu/conventions/test_mutable_module_state_names.py",
+            "tests/cpu/conventions/test_module_names.py",
+            "tests/cpu/conventions/test_package_inits.py",
+            "tests/cpu/conventions/test_logger_form.py",
+            "tests/cpu/conventions/test_defaults_read_their_owner.py",
         ],
     ]
     out_chunks = []

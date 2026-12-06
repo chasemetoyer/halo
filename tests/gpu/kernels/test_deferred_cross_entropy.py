@@ -177,3 +177,7 @@ def test_warmup_compiles_once():
     loss.backward()
     assert len(_deferred_ce_fwd_kernel.cache[device.index]) == before_fwd
     assert len(_deferred_ce_bwd_kernel.cache[device.index]) == before_bwd
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
