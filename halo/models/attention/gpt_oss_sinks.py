@@ -13,6 +13,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssPreTrainedModel
 
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
+from halo.models.attention.gpt_oss_attention_replay import install_full_attention_replay
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.model_classes import mapped_model_class
 from halo.models.introspection.module_tree import backbone_with_layers
@@ -260,6 +261,10 @@ def apply_sinks_policy(
             f"(model_type={getattr(model_config, 'model_type', '?')!r}). The GptOss layer walk "
             "failed — fix the layout resolution instead of training with an unapplied sink policy."
         )
+    if policy is SinksPolicy.LIVE and attn_implementation == "flex_attention":
+        for index, attention in _gpt_oss_sink_attentions(model, model_config):
+            if model_config.layer_types[index] == "full_attention":
+                install_full_attention_replay(attention)
     setattr(model, SINKS_POLICY_ATTR, policy)
 
 
