@@ -2,7 +2,9 @@
 """The reentrant checkpoint's expert GEMM replay: the recompute attaches the first pass's frozen base product instead of
 running the GEMM, and every gradient matches the stock recompute bit for bit; past the memory budget it recomputes."""
 
+import contextlib
 import functools
+import os
 
 import torch
 from torch import nn
@@ -44,8 +46,23 @@ class _ExpertLayer(nn.Module):
         return x + self._expert_base_proj(hidden, "down", offs, torch.bfloat16)
 
 
-def _train_step(fraction: str, expert_dtype=torch.bfloat16, trainable_experts=False):
-    """The step's base GEMM calls by grad mode and its gradients."""
+@contextlib.contextmanager
+def _replay_knob(fraction: str | None):
+    """The knob pinned to ``fraction``, or unset for the default."""
+    if fraction is not None:
+        with env_pinned(REPLAY_KNOB, fraction):
+            yield
+        return
+    previous = os.environ.pop(REPLAY_KNOB, None)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            os.environ[REPLAY_KNOB] = previous
+
+
+def _train_step(fraction: str | None, expert_dtype=torch.bfloat16, trainable_experts=False):
+    """The step's base GEMM calls by grad mode and its gradients; ``fraction`` None leaves the knob unset."""
     torch.manual_seed(0)
     calls: list[str] = []
     layers = [_ExpertLayer(calls) for _ in range(LAYERS)]
@@ -56,7 +73,7 @@ def _train_step(fraction: str, expert_dtype=torch.bfloat16, trainable_experts=Fa
     x = torch.randn(sum(COUNTS), HIDDEN, device=DEV, dtype=torch.bfloat16, requires_grad=True)
     offs = torch.cumsum(torch.tensor(COUNTS, device=DEV), 0).to(torch.int32)
     run = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))
-    with env_pinned(REPLAY_KNOB, fraction):
+    with _replay_knob(fraction):
         hidden = x
         for layer in layers:
             hidden = run(layer, hidden, offs)
@@ -81,6 +98,17 @@ def test_the_recompute_replays_every_base_gemm_bitwise():
     assert {key: after[key] - before[key] for key in after} == {"kept": 2 * LAYERS, "replayed": 2 * LAYERS}
     assert stock_calls == ["no_grad", "no_grad"] * LAYERS + ["grad", "grad"] * LAYERS, stock_calls
     assert calls == ["no_grad", "no_grad"] * LAYERS, f"the recompute still ran base GEMMs: {calls}"
+    _assert_bitwise(grads, stock)
+
+
+def test_the_default_replays_and_zero_turns_it_off():
+    stock_calls, stock = _train_step("0")
+    assert stock_calls == ["no_grad", "no_grad"] * LAYERS + ["grad", "grad"] * LAYERS, stock_calls
+    before = gemm_replay_counts()
+    calls, grads = _train_step(None)
+    after = gemm_replay_counts()
+    assert {key: after[key] - before[key] for key in after} == {"kept": 2 * LAYERS, "replayed": 2 * LAYERS}
+    assert calls == ["no_grad", "no_grad"] * LAYERS, f"the default did not replay: {calls}"
     _assert_bitwise(grads, stock)
 
 
@@ -118,6 +146,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "recompute_replays_every_base_gemm_bitwise", test_the_recompute_replays_every_base_gemm_bitwise
     )
+    record_check(checks, "default_replays_and_zero_turns_it_off", test_the_default_replays_and_zero_turns_it_off)
     record_check(
         checks, "past_the_budget_the_recompute_runs_the_gemm", test_past_the_memory_budget_the_recompute_runs_the_gemm
     )
