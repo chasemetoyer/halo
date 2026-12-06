@@ -16,6 +16,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.grouped_mm import unread_rows
 
 logger = logging.getLogger(__name__)
 
@@ -360,12 +361,16 @@ class _FusedExpertBiasGLU(torch.autograd.Function):
         expert_ids: torch.Tensor,
         combine: GluCombine,
     ) -> torch.Tensor:
-        shape = gate.shape
+        gate2d, up2d, biases = _FusedExpertBiasGLU._save(ctx, gate, up, gate_bias, up_bias, expert_ids, combine)
+        return _glu_forward(gate2d, up2d, combine, biases).view(gate.shape)
+
+    @staticmethod
+    def _save(ctx, gate, up, gate_bias, up_bias, expert_ids, combine):
         gate2d, up2d = _as_rows(gate), _as_rows(up)
         biases = _ExpertBiases(gate_bias, up_bias, expert_ids)
         ctx.save_for_backward(gate2d, up2d, *biases)
-        ctx.combine, ctx.shape = combine, shape
-        return _glu_forward(gate2d, up2d, combine, biases).view(shape)
+        ctx.combine, ctx.shape = combine, gate.shape
+        return gate2d, up2d, biases
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -374,6 +379,16 @@ class _FusedExpertBiasGLU(torch.autograd.Function):
         dup = torch.empty_like(up, memory_format=torch.contiguous_format)
         _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine, _ExpertBiases(*biases))
         return dgate.view(ctx.shape), dup.view(ctx.shape), None, None, None, None
+
+
+class _ReplayedFusedExpertBiasGLU(_FusedExpertBiasGLU):
+    """:class:`_FusedExpertBiasGLU` whose output no backward reads (its consumer a frozen-weight GEMM): returns an
+    unread placeholder of its shape and differentiates as the stock combine does, from the same raw projections."""
+
+    @staticmethod
+    def forward(ctx, gate, up, gate_bias, up_bias, expert_ids, combine):
+        _FusedExpertBiasGLU._save(ctx, gate, up, gate_bias, up_bias, expert_ids, combine)
+        return unread_rows(gate.shape, gate)
 
 
 def _validate_expert_bias_operands(
@@ -487,6 +502,20 @@ class GluCombine:
             )
         _validate_expert_bias_operands(gate, up, gate_bias, up_bias, expert_ids)
         return _FusedExpertBiasGLU.apply(
+            gate, up, gate_bias.contiguous(), up_bias.contiguous(), expert_ids.contiguous(), self
+        )
+
+    def replayed_with_expert_bias(
+        self,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        gate_bias: torch.Tensor,
+        up_bias: torch.Tensor,
+        expert_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """:meth:`with_expert_bias` for a checkpoint recompute whose consumer replays a frozen-weight product: runs no
+        kernel and returns an unread placeholder, with the stock backward from ``gate`` and ``up``."""
+        return _ReplayedFusedExpertBiasGLU.apply(
             gate, up, gate_bias.contiguous(), up_bias.contiguous(), expert_ids.contiguous(), self
         )
 

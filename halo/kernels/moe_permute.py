@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.grouped_mm import unread_rows
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
@@ -214,6 +215,22 @@ class MoEGatherPermute(torch.autograd.Function):
         return gather_reduce_rows(grad_sorted, inv_map), None, None
 
 
+class _ReplayedGatherPermute(MoEGatherPermute):
+    """:class:`MoEGatherPermute` whose rows no backward reads (every consumer a frozen-weight GEMM): returns an unread
+    placeholder of their shape and differentiates as the stock gather does."""
+
+    @staticmethod
+    def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
+        ctx.save_for_backward(inv_map)
+        return unread_rows((sorted_token_idx.shape[0], tokens.shape[1]), tokens)
+
+
+def replayed_gather_permute(tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
+    """``MoEGatherPermute.apply`` for a checkpoint recompute whose consumers replay frozen-weight products: no gather
+    kernel, the same gradient."""
+    return _ReplayedGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+
+
 class MoEWeightedUnpermute(torch.autograd.Function):
     """``out[r] = sum_k w[j] * (expert_out[j] + bias[expert_ids[j]])`` for ``j = inv_map[r, k]``. Numerically the
     eager ``(expert_out + bias[expert_ids]) * w`` then padded gather-sum, without materializing the gathered bias,
@@ -230,6 +247,15 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         inv_map,
         *bias_args: torch.Tensor | None,
     ):
+        expert_out, weights, bias, expert_ids = MoEWeightedUnpermute._save(
+            ctx, expert_out, weights, sorted_token_idx, bias_args, extra_args=0
+        )
+        return gather_reduce_rows(expert_out, inv_map, weights, bias, expert_ids)
+
+    @staticmethod
+    def _save(ctx, expert_out, weights, sorted_token_idx, bias_args, *, extra_args: int):
+        """Save what the backward reads; return ``(expert_out, weights, bias, expert_ids)`` contiguous. ``extra_args``
+        counts trailing forward arguments past the bias pair, each taking a ``None`` gradient."""
         if len(bias_args) == 0:
             bias = expert_ids = None
         elif len(bias_args) == 2:
@@ -243,7 +269,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         expert_ids_c = expert_ids.contiguous() if expert_ids is not None else None
         ctx.weight_grad = ctx.needs_input_grad[1]
         ctx.has_bias = bias is not None
-        ctx.extra_nones = (None,) * len(bias_args)
+        ctx.extra_nones = (None,) * (len(bias_args) + extra_args)
         ctx.save_for_backward(
             expert_out if ctx.weight_grad else None,
             weights,
@@ -251,7 +277,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             bias_c if ctx.weight_grad else None,
             expert_ids_c if ctx.weight_grad else None,
         )
-        return gather_reduce_rows(expert_out, inv_map, weights, bias_c, expert_ids_c)
+        return expert_out, weights, bias_c, expert_ids_c
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -296,6 +322,23 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             None,
             *ctx.extra_nones,
         )
+
+
+class _ReplayedWeightedUnpermute(MoEWeightedUnpermute):
+    """:class:`MoEWeightedUnpermute` whose output a first pass already computed: returns ``output`` (the last argument)
+    and differentiates as the stock unpermute does, from the same saved operands."""
+
+    @staticmethod
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, *bias_args_and_output: torch.Tensor | None):
+        *bias_args, output = bias_args_and_output
+        MoEWeightedUnpermute._save(ctx, expert_out, weights, sorted_token_idx, tuple(bias_args), extra_args=1)
+        return output
+
+
+def replayed_weighted_unpermute(output: torch.Tensor, expert_out, weights, sorted_token_idx, inv_map, *bias_args):
+    """``output``, a no-grad ``MoEWeightedUnpermute.apply`` of the same operands, attached to the graph as that
+    unpermute, so a checkpoint recompute runs no gather-reduce kernel and the backward is unchanged."""
+    return _ReplayedWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map, *bias_args, output)
 
 
 class MoEExpertBiasGather(torch.autograd.Function):
