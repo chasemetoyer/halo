@@ -125,8 +125,8 @@ def weight_sync_gather_ahead() -> int:
 
 def moe_gemm_replay_memory_fraction() -> float:
     """Share of device memory the allocated total may reach while a reentrant checkpoint's first pass keeps frozen
-    expert GEMM outputs for its recompute to replay; ``0``, the default, turns the replay off."""
-    value = env_float("HALO_MOE_GEMM_REPLAY_MEMORY_FRACTION", 0.0)
+    expert GEMM outputs for its recompute to replay; ``0.5`` by default, ``0`` turns the replay off."""
+    value = env_float("HALO_MOE_GEMM_REPLAY_MEMORY_FRACTION", 0.5)
     if not 0 <= value < 1:
         logger.warning(f"Ignoring HALO_MOE_GEMM_REPLAY_MEMORY_FRACTION={value!r} (expected [0, 1)); replay stays off.")
         return 0.0
