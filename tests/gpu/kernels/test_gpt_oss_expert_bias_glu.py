@@ -16,7 +16,7 @@ from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
 
 from halo.distributed.expert_parallel.families import gpt_oss
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
-from halo.kernels import fused_glu
+from halo.kernels import fused_glu, moe_permute
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.harness import gpu_test_main, record_check
@@ -30,6 +30,8 @@ ROUTINGS = ("balanced", "skewed")
 # Wide enough that most gate and up sums round in bf16, their exponents differing from the projections'.
 BIAS_STD = 0.5
 _GLU_KERNELS = (fused_glu._glu_fwd_kernel, fused_glu._glu_bwd_kernel)
+_UNPERMUTE_KERNELS = (moe_permute._gather_reduce_kernel, moe_permute._weighted_unpermute_bwd_kernel)
+_WARMED_KERNELS = _GLU_KERNELS + _UNPERMUTE_KERNELS
 
 
 def _layer(*, frozen: bool = True) -> EPGptOssMoELayer:
@@ -70,7 +72,10 @@ def _receive(tokens: int, routing: str) -> tuple[torch.Tensor, ...]:
 
 
 def _gathered_path():
-    return patch.object(EPGptOssMoELayer, "_uses_fused_bias_glu", return_value=False)
+    return (
+        patch.object(EPGptOssMoELayer, "_uses_fused_bias_glu", return_value=False),
+        patch.object(EPGptOssMoELayer, "_uses_fused_unpermute_bias", return_value=False),
+    )
 
 
 def _compute(layer: EPGptOssMoELayer, hidden, experts, gate, grad) -> dict:
@@ -100,7 +105,8 @@ def test_bias_reading_compute_is_bit_identical_to_the_gathered_path(
     """The same projections, the same rounded sums and the same down projection, so the output and the gradients of the
     hidden states and gate weights agree bit for bit; the gate and up gathers are gone, the down one stays."""
     receive = _receive(tokens, routing)
-    with _gathered_path():
+    p1, p2 = _gathered_path()
+    with p1, p2:
         gathered = _compute(layer, *receive)
     read = _compute(layer, *receive)
     names = ("out", "d_hidden", "d_gate_weights")
@@ -111,26 +117,26 @@ def test_bias_reading_compute_is_bit_identical_to_the_gathered_path(
     log(f"  {tokens} tokens {routing}: {report}; bias tables gathered {gathered['gathers']} -> {read['gathers']}")
     assert "_FusedExpertBiasGLUBackward" in read["nodes"] and "_FusedGLUBackward" not in read["nodes"], read["nodes"]
     assert "_FusedGLUBackward" in gathered["nodes"], gathered["nodes"]
-    assert (gathered["gathers"], read["gathers"]) == (3, 1)
+    assert (gathered["gathers"], read["gathers"]) == (3, 0)
     assert all(torch.equal(got, want) for got, want in zip(read["tensors"], gathered["tensors"], strict=True)), report
 
 
-def _glu_binaries() -> list[int]:
-    return [len(kernel.device_caches[torch.cuda.current_device()][0]) for kernel in _GLU_KERNELS]
+def _warmed_binaries() -> list[int]:
+    return [len(kernel.device_caches[torch.cuda.current_device()][0]) for kernel in _WARMED_KERNELS]
 
 
-def _clear_glu_binaries() -> None:
-    for kernel in _GLU_KERNELS:
+def _clear_warmed_binaries() -> None:
+    for kernel in _WARMED_KERNELS:
         kernel.device_caches.clear()
 
 
 def _warm(layer: EPGptOssMoELayer) -> tuple[list[int], list[str]]:
     """Binaries the layer's first-forward warm-up leaves compiled, from an empty cache, and the lines it logs."""
-    _clear_glu_binaries()
+    _clear_warmed_binaries()
     with TestCase().assertLogs(gpt_oss.logger, level="INFO") as logged:
         layer._warm_expert_kernels(torch.device("cuda"), torch.bfloat16, HIDDEN, TOP_K)
     torch.cuda.synchronize()
-    return _glu_binaries(), logged.output
+    return _warmed_binaries(), logged.output
 
 
 def _run_every_receive(layer: EPGptOssMoELayer) -> None:
@@ -150,8 +156,9 @@ def test_the_warm_up_compiles_every_binary_the_bias_reading_path_launches():
     layer = _layer()
     warm, logged = _warm(layer)
     assert any(line.endswith("gate and up expert biases read inside the fused activation") for line in logged), logged
+    assert any(line.endswith("down expert bias read inside MoEWeightedUnpermute") for line in logged), logged
     _run_every_receive(layer)
-    assert _glu_binaries() == warm, f"binaries after the warm-up {warm}, after every receive {_glu_binaries()}"
+    assert _warmed_binaries() == warm, f"binaries after the warm-up {warm}, after every receive {_warmed_binaries()}"
 
 
 def test_the_warm_up_check_sees_a_binary_left_cold():
@@ -160,9 +167,10 @@ def test_the_warm_up_check_sees_a_binary_left_cold():
     layer = _layer(frozen=False)
     warm, logged = _warm(layer)
     assert any("gate and up expert biases gathered, since gate_bias requires grad" in line for line in logged), logged
+    assert any("down expert bias gathered, since down_bias requires grad" in line for line in logged), logged
     layer.requires_grad_(False)
     _run_every_receive(layer)
-    after = _glu_binaries()
+    after = _warmed_binaries()
     assert all(late > early for late, early in zip(after, warm, strict=True)), (warm, after)
 
 

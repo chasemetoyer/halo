@@ -16,7 +16,11 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    warm_permute_kernels,
+)
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -171,7 +175,7 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    self._warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -218,6 +222,11 @@ class EPExpertComputeMixin:
         gate, up = gate_up.chunk(2, dim=-1)
         return self._glu_combine(gate.contiguous(), up.contiguous())
 
+    def _warm_permute_kernels(
+        self, num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        warm_permute_kernels(num_tokens, hidden, top_k, device, dtype)
+
     def _compute_experts(
         self,
         tokens: torch.Tensor,
@@ -249,11 +258,26 @@ class EPExpertComputeMixin:
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            expert_out, expert_bias = self._grouped_expert_ffn_for_unpermute(
+                sorted_tokens, offs, sorted_expert_ids, output_dtype
+            )
 
-        return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
-        )
+        expert_out = expert_out.to(output_dtype).contiguous()
+        if expert_bias is not None:
+            return MoEWeightedUnpermute.apply(
+                expert_out, sorted_weights.to(output_dtype), sorted_token_idx, inv_map, expert_bias, sorted_expert_ids
+            )
+        return MoEWeightedUnpermute.apply(expert_out, sorted_weights.to(output_dtype), sorted_token_idx, inv_map)
+
+    def _grouped_expert_ffn_for_unpermute(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return ``(expert_out, deferred_bias)`` for :class:`MoEWeightedUnpermute`."""
+        return self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype), None
 
     def _grouped_expert_ffn(
         self,
