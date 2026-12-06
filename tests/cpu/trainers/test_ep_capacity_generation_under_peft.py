@@ -20,6 +20,7 @@ from transformers import PreTrainedTokenizerFast, Trainer
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM
+from transformers.models.gpt_oss.modeling_gpt_oss import GptOssConfig, GptOssForCausalLM
 from trl import SFTConfig
 
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, register_forward_generation_hook
@@ -29,7 +30,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.cp_model import unpatched_cp_wrapper
-from tests.common.models import TINY_GEMMA4_MOE_CONFIG
+from tests.common.models import TINY_GEMMA4_MOE_CONFIG, TINY_GPTOSS_CONFIG
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 
 _INPUT_IDS = [3, 4, 5, 6]
@@ -126,6 +127,28 @@ def _trainer(
         peft_config=peft_config,
         moe_balancing="none",
     )
+
+
+def test_gpt_oss_projection_replay_installs_after_ep_takes_checkpointing(tmp_path):
+    config = GptOssConfig(
+        **{**TINY_GPTOSS_CONFIG, "num_hidden_layers": 24, "hidden_size": 64, "intermediate_size": 64}
+    )
+    model = GptOssForCausalLM(config)
+    apply_ep_layers(model, single_process_ep_config(config.num_local_experts, use_grouped_gemm=True))
+    assert sum(isinstance(m, EPMoELayerBase) for m in model.modules()) == 24
+    targets = ["q_proj", "k_proj", "v_proj", "o_proj"]
+    trainer = _trainer(
+        tmp_path,
+        model,
+        LoraConfig(task_type="CAUSAL_LM", r=4, target_modules=targets),
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        parallelism={"use_grouped_gemm": True},
+    )
+    assert trainer.args.gradient_checkpointing is False
+    bases = [getattr(layer.self_attn, name).base_layer for layer in model.model.layers for name in targets]
+    assert len(bases) == 96
+    assert all(getattr(m, "_halo_projection_counts", None) == [0, 0] for m in bases)
 
 
 def _generation_delta(module: torch.nn.Module, forwards: int) -> int:
