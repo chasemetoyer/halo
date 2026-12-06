@@ -105,7 +105,8 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
 
 def find_unpermute_bias_refusal(bias: torch.Tensor | None, *, dtype: torch.dtype, on_cuda: bool) -> str | None:
     """Why :class:`MoEWeightedUnpermute` cannot read ``bias`` itself, or None when it can: CUDA only, frozen in
-    ``dtype``, since the kernel computes no bias gradient and rounds the sum to ``dtype`` before weighting."""
+    ``dtype``, since the kernel computes no bias gradient and rounds the sum to ``dtype`` before weighting. Each id in
+    ``expert_ids`` must lie in ``[0, E)`` (not checked in kernel; ``sort_routing_by_expert`` keeps only local ids)."""
     if not on_cuda:
         return "CPU tensors keep the gathered add"
     if bias is None:
@@ -216,7 +217,8 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     """``out[r] = sum_k w[j] * (expert_out[j] + bias[expert_ids[j]])`` for ``j = inv_map[r, k]``. Numerically the
     eager ``(expert_out + bias[expert_ids]) * w`` then padded gather-sum, without materializing the gathered bias,
     the biased output, or each weighted row. ``expert_out`` (and ``bias``) are saved only when ``weights`` needs a
-    gradient, the one gradient that reads them."""
+    gradient, the one gradient that reads them. Each ``expert_ids`` entry must lie in ``[0, E)``, which the kernel
+    does not check: ``sort_routing_by_expert`` drops ``-1`` padding and asserts local ids."""
 
     @staticmethod
     def forward(
@@ -225,9 +227,14 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         weights,
         sorted_token_idx,
         inv_map,
-        bias: torch.Tensor | None = None,
-        expert_ids: torch.Tensor | None = None,
+        *bias_args: torch.Tensor | None,
     ):
+        if len(bias_args) == 0:
+            bias = expert_ids = None
+        elif len(bias_args) == 2:
+            bias, expert_ids = bias_args
+        else:
+            raise ValueError(f"MoEWeightedUnpermute expected 4 or 6 arguments, got {4 + len(bias_args)}.")
         _validate_unpermute_bias_operands(expert_out, bias, expert_ids)
         # The backward kernel indexes saved tensors by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
@@ -235,6 +242,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         expert_ids_c = expert_ids.contiguous() if expert_ids is not None else None
         ctx.weight_grad = ctx.needs_input_grad[1]
         ctx.has_bias = bias is not None
+        ctx.extra_nones = (None,) * len(bias_args)
         ctx.save_for_backward(
             expert_out if ctx.weight_grad else None,
             weights,
@@ -251,10 +259,10 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             gathered = grad_out.index_select(0, sorted_token_idx)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
             if not ctx.weight_grad:
-                return grad_expert, None, None, None, None, None
+                return grad_expert, None, None, None, *ctx.extra_nones
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
-            return grad_expert, grad_weights.to(weights.dtype), None, None, None, None
+            return grad_expert, grad_weights.to(weights.dtype), None, None, *ctx.extra_nones
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
@@ -280,7 +288,13 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 HAS_BIAS=ctx.has_bias,
                 BLOCK_H=_BLOCK_H,
             )
-        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None, None, None
+        return (
+            grad_expert,
+            grad_weights.to(weights.dtype) if ctx.weight_grad else None,
+            None,
+            None,
+            *ctx.extra_nones,
+        )
 
 
 class MoEExpertBiasGather(torch.autograd.Function):

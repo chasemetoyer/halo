@@ -172,5 +172,18 @@ def test_deferred_down_bias_matches_gathered_ffn_output(monkeypatch):
     assert torch.equal(raw_down + deferred_bias[sorted_expert_ids], gathered)
 
 
+@pytest.mark.parametrize("extra_args", ((), (None, None)), ids=("4-arg", "6-arg"))
+@pytest.mark.parametrize("weight_grad", (False, True), ids=("frozen-weights", "grad-weights"))
+def test_unpermute_backward_matches_forward_arity(extra_args, weight_grad):
+    token_idx = torch.arange(ROWS, dtype=torch.long)
+    inv_map = build_inv_map(token_idx, ROWS, 1)
+    eo = torch.randn(ROWS, 8, dtype=torch.float64, requires_grad=True)
+    w = torch.rand(ROWS, dtype=torch.float64, requires_grad=weight_grad)
+    out = MoEWeightedUnpermute.apply(eo, w, token_idx, inv_map, *extra_args)
+    out.sum().backward()
+    assert eo.grad is not None
+    assert (w.grad is not None) == weight_grad
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
