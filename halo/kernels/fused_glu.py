@@ -1,12 +1,14 @@
 """Fused GLU combines for MoE expert compute: one row-strided Triton kernel pair serves SiLU, tanh-GELU and the clamped
 SwiGLU family. :meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection in place and returns its gradient as
-one buffer, so the expert path copies on neither side of the activation."""
+one buffer, and :meth:`GluCombine.with_expert_bias` reads each row's frozen expert bias in the kernel, so the expert path
+copies on neither side of the activation."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 import triton
@@ -31,6 +33,14 @@ _GELU_TANH_COEFF = tl.constexpr(0.044715)
 
 # Both saturating tails, both signs, zero and near-zero; it separates every registered ``ACT2FN`` activation.
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
+
+
+class _ExpertBiases(NamedTuple):
+    """Frozen ``[E, M]`` gate and up bias tables, and each row's int64 local expert id into them."""
+
+    gate: torch.Tensor
+    up: torch.Tensor
+    expert_ids: torch.Tensor
 
 
 def _computes_exactly(act_fn: object, reference_fn: Callable[[torch.Tensor], torch.Tensor], name: str) -> bool:
@@ -113,6 +123,14 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
     return activated, up_g, gate_a, s, glu
 
 
+@triton.jit
+def _plus_expert_bias(value, operand_ptr, bias_ptr, expert, width, cols, mask):
+    """``value + bias[expert]`` rounded to the operand's dtype, where torch's add of the gathered bias row rounds it,
+    and returned in fp32."""
+    bias = tl.load(bias_ptr + expert * width + cols, mask=mask).to(tl.float32)
+    return (value + bias).to(operand_ptr.dtype.element_ty, fp_downcast_rounding="rtne").to(tl.float32)
+
+
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
 @triton.jit(do_not_specialize=["n_rows"])
@@ -126,9 +144,13 @@ def _glu_fwd_kernel(
     stride_up,
     alpha,
     limit,
+    gate_bias_ptr,
+    up_bias_ptr,
+    expert_ids_ptr,
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -141,6 +163,10 @@ def _glu_fwd_kernel(
         mask = col_mask & (row < n_rows)
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        if HAS_BIAS:
+            expert = tl.load(expert_ids_ptr + row, mask=row < n_rows, other=0)
+            gate = _plus_expert_bias(gate, gate_ptr, gate_bias_ptr, expert, width, cols, mask)
+            up = _plus_expert_bias(up, up_ptr, up_bias_ptr, expert, width, cols, mask)
         if ACTIVATION == 0:
             out = gate * tl.sigmoid(gate) * up
         elif ACTIVATION == 1:
@@ -167,9 +193,13 @@ def _glu_bwd_kernel(
     stride_dup,
     alpha,
     limit,
+    gate_bias_ptr,
+    up_bias_ptr,
+    expert_ids_ptr,
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -181,6 +211,11 @@ def _glu_bwd_kernel(
         mask = col_mask & (row < n_rows)
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        if HAS_BIAS:
+            # The forward's rounded sums again, from the raw projections it saved.
+            expert = tl.load(expert_ids_ptr + row, mask=row < n_rows, other=0)
+            gate = _plus_expert_bias(gate, gate_ptr, gate_bias_ptr, expert, width, cols, mask)
+            up = _plus_expert_bias(up, up_ptr, up_bias_ptr, expert, width, cols, mask)
         dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
         if ACTIVATION == 0:
             sigmoid = tl.sigmoid(gate)
@@ -211,21 +246,31 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1, t.shape[-1])
 
 
-def _kernel_args(combine: GluCombine) -> dict:
+def _kernel_args(combine: GluCombine, gate: torch.Tensor, biases: _ExpertBiases | None) -> dict:
+    # Unread without biases; ``gate`` fills the three pointers, so a stock launch specializes on nothing new.
+    gate_bias, up_bias, expert_ids = (gate, gate, gate) if biases is None else biases
     return {
         "alpha": combine.alpha,
         "limit": combine.limit,
+        "gate_bias_ptr": gate_bias,
+        "up_bias_ptr": up_bias,
+        "expert_ids_ptr": expert_ids,
         "ACTIVATION": combine.activation,
         "CLAMP_ACTIVATED": combine.clamp_activated,
         "UP_PLUS_ONE": combine.up_plus_one,
+        "HAS_BIAS": biases is not None,
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def _glu_forward(
+    gate: torch.Tensor, up: torch.Tensor, combine: GluCombine, biases: _ExpertBiases | None = None
+) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine, gate, biases), **tile
+    )
     return out
 
 
@@ -236,6 +281,7 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
+    biases: _ExpertBiases | None = None,
 ) -> None:
     n_rows, width = gate.shape
     grid, tile = _glu_launch(n_rows, width)
@@ -251,7 +297,7 @@ def _glu_backward(
         up.stride(0),
         dgate.stride(0),
         dup.stride(0),
-        **_kernel_args(combine),
+        **_kernel_args(combine, gate, biases),
         **tile,
     )
 
@@ -297,6 +343,66 @@ class _FusedPackedGLU(torch.autograd.Function):
         grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
         _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], ctx.combine)
         return grad.view(ctx.shape), None
+
+
+class _FusedExpertBiasGLU(torch.autograd.Function):
+    """The combine of ``gate + gate_bias[expert_ids]`` and ``up + up_bias[expert_ids]``, each row's bias read in the
+    kernel instead of gathered to ``[rows, M]``. It saves the raw projections, from which the backward recomputes the
+    rounded sums, and returns no bias gradient."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        gate_bias: torch.Tensor,
+        up_bias: torch.Tensor,
+        expert_ids: torch.Tensor,
+        combine: GluCombine,
+    ) -> torch.Tensor:
+        shape = gate.shape
+        gate2d, up2d = _as_rows(gate), _as_rows(up)
+        biases = _ExpertBiases(gate_bias, up_bias, expert_ids)
+        ctx.save_for_backward(gate2d, up2d, *biases)
+        ctx.combine, ctx.shape = combine, shape
+        return _glu_forward(gate2d, up2d, combine, biases).view(shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up, *biases = ctx.saved_tensors
+        dgate = torch.empty_like(gate, memory_format=torch.contiguous_format)
+        dup = torch.empty_like(up, memory_format=torch.contiguous_format)
+        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine, _ExpertBiases(*biases))
+        return dgate.view(ctx.shape), dup.view(ctx.shape), None, None, None, None
+
+
+def _validate_expert_bias_operands(
+    gate: torch.Tensor, up: torch.Tensor, gate_bias: torch.Tensor, up_bias: torch.Tensor, expert_ids: torch.Tensor
+) -> None:
+    """Raise unless ``gate`` and ``up`` share one ``[..., M]`` shape, each bias is a frozen ``[E, M]`` table of its
+    operand's dtype, and ``expert_ids`` holds one int64 id per row."""
+    if gate.shape != up.shape or gate_bias.shape != up_bias.shape:
+        raise ValueError(
+            f"gate {tuple(gate.shape)} and up {tuple(up.shape)} must share one shape, and so must gate_bias "
+            f"{tuple(gate_bias.shape)} and up_bias {tuple(up_bias.shape)}."
+        )
+    width = gate.shape[-1]
+    for name, bias, operand in (("gate_bias", gate_bias, gate), ("up_bias", up_bias, up)):
+        if bias.dim() != 2 or bias.shape[1] != width or bias.dtype != operand.dtype:
+            raise ValueError(
+                f"{name} must be an [experts, {width}] table in the operand dtype {operand.dtype}, got "
+                f"{tuple(bias.shape)} {bias.dtype}: torch would promote a mixed-dtype add, which the kernel does not."
+            )
+        if bias.requires_grad:
+            raise ValueError(
+                f"{name} requires grad, but GluCombine.with_expert_bias computes no bias gradient; add a trainable "
+                f"bias through MoEExpertBiasGather and call the combine instead."
+            )
+    if expert_ids.dtype != torch.long or expert_ids.shape != gate.shape[:-1]:
+        raise ValueError(
+            f"expert_ids must hold one int64 id per row, shape {tuple(gate.shape[:-1])}; got "
+            f"{tuple(expert_ids.shape)} {expert_ids.dtype}."
+        )
 
 
 def fused_glu_enabled() -> bool:
@@ -348,6 +454,27 @@ class GluCombine:
         if gate_up.is_cuda and fused_glu_enabled():
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
+
+    def with_expert_bias(
+        self,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        gate_bias: torch.Tensor,
+        up_bias: torch.Tensor,
+        expert_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """``self(gate + gate_bias[expert_ids], up + up_bias[expert_ids])``, with each row's bias read in the kernel and
+        each sum rounded to its operand's dtype, as torch's add rounds it, before the activation. Fused CUDA only, and
+        frozen biases only, since it computes no bias gradient; raises otherwise."""
+        if not (gate.is_cuda and fused_glu_enabled()):
+            raise RuntimeError(
+                "GluCombine.with_expert_bias runs only the fused CUDA kernel; on CPU or under HALO_FUSED_GLU=0, add "
+                "the gathered bias rows and call the combine."
+            )
+        _validate_expert_bias_operands(gate, up, gate_bias, up_bias, expert_ids)
+        return _FusedExpertBiasGLU.apply(
+            gate, up, gate_bias.contiguous(), up_bias.contiguous(), expert_ids.contiguous(), self
+        )
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:

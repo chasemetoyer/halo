@@ -65,6 +65,8 @@ The bias gather, `MoEExpertBiasGather` in `EPGptOssMoELayer`'s grouped path, com
 
 On that gpt-oss-20b EP step the atomic-free path runs about 5× faster than the default backward, and board power rises from about 34% to about 56% of the limit. Plain FSDP with grouped GEMM runs about 1.65× faster. The loss curve is identical.
 
+Frozen gate and up biases skip the broadcast. GptOss's fused activation reads them by expert id ([GPT-OSS → EP layer](../models/gpt-oss.md#ep-layer)), so the grouped path gathers only the down bias. On one H200 at gpt-oss-20b's expert shapes, 8,192 tokens at top-4, the expert block's forward runs 11% faster and its backward 2% slower, 4.7% faster in all, with outputs and token gradients bit-identical.
+
 ### The atomic-free gather-reduce permute
 
 The token permute/unpermute (`MoEGatherPermute`, `MoEWeightedUnpermute`, `halo/kernels/moe_permute.py`) is the larger lever for high-top_k MoE. On Qwen3.6 (top-8, 256 experts, 32 local per rank at `ep8`) the scatter-back `index_add_` takes about 32% of the step, 4.3 ms per call.

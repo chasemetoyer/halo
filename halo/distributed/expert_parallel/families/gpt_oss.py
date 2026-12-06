@@ -143,12 +143,33 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
+        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias. Frozen gate
+        and up biases are read by expert id inside the activation, so neither is gathered to ``[rows, M]``."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
-        gated = self._gptoss_glu(gate, up)
+        gate_bias, up_bias = (getattr(self, f"{attr}_bias", None) for attr in (gate_attr, up_attr))
+        if self._uses_fused_bias_glu(sorted_tokens, gate_bias, up_bias, output_dtype):
+            gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
+            up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
+            gated = self._gptoss_glu.with_expert_bias(gate, up, gate_bias, up_bias, sorted_expert_ids)
+        else:
+            gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
+            up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
+            gated = self._gptoss_glu(gate, up)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
+
+    def _uses_fused_bias_glu(
+        self,
+        tokens: torch.Tensor,
+        gate_bias: torch.Tensor | None,
+        up_bias: torch.Tensor | None,
+        dtype: torch.dtype,
+    ) -> bool:
+        """Whether the fused activation reads the gate and up biases itself: on CUDA with the fused GLU on, both biases
+        present, frozen and in the compute dtype. A trainable bias keeps the gather, whose backward is its gradient."""
+        on_fused_kernel = tokens.is_cuda and fused_glu_enabled()
+        return on_fused_kernel and all(
+            bias is not None and not bias.requires_grad and bias.dtype == dtype for bias in (gate_bias, up_bias)
+        )
 
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
@@ -159,8 +180,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
-        """Every path runs the same Triton kernel and differs only in how the halves reach it: grouped-GEMM and ETP
-        store them contiguous, the per-expert loop splits one interleaved output."""
+        """The latched combine in the layout each path hands it: grouped-GEMM and ETP store the halves contiguous, the
+        per-expert loop splits one interleaved output. The grouped path's bias-reading variant warms with its GEMMs."""
         if self._use_grouped_mm or self.expert_tp_size > 1:
             gate, up = (half.contiguous() for half in gate_up.chunk(2, dim=-1))
         else:

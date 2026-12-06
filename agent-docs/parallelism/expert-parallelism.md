@@ -438,8 +438,10 @@ run dtype and at fp32, the expert biases' dtype under `fp32_experts` (`_warm_ind
 The bf16 grouped GEMM's forward and input gradient pick one of two CUTLASS tiles by the mean rows per local expert,
 which follow the routing; the small tile serves 128 rows or fewer
 ([Grouped GEMM](../optimization/grouped-gemm.md#tile-selection)). So the same pass runs the layer's own expert FFN, forward and backward, at one row per local expert and at 129 (`_warm_expert_gemm`), with the
-expert adapters on even when that first forward has them off. Its backward takes the gradients of the expert
-parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
+expert adapters on even when that first forward has them off. With frozen gate and up biases it compiles GptOss's
+bias-reading activation, the form its grouped path then runs ([GPT-OSS](../models/gpt-oss.md#ep-layer)). Its backward
+takes the gradients of the expert parameters as well as the tokens', so it also runs a trainable expert bias's gather
+backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
 receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
 also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
@@ -609,7 +611,7 @@ before the process groups (`reject_ep_without_family`), and one that still patch
 **Axis combinations.** EP composes with one of TP, CP, ETP or PP; the allowlist and the topology rules
 on top of it: [Supported combinations](README.md#supported-combinations).
 
-**Kernel warm-up.** GptOss's expert-bias gradient is one cuBLAS GEMM contracting over the receive, whose kernel cuBLAS
+**Kernel warm-up.** A trainable GptOss expert bias takes its gradient as one cuBLAS GEMM contracting over the receive, whose kernel cuBLAS
 picks by the receive's length, so the [warm-up](#kernels) runs it at its own receive sizes only and a rank can still
 load another kernel for it mid-step the first time its receive falls in a new size class.
 

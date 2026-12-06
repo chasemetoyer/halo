@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""Fused MoE GLU kernels match their eager references, forward and backward.
+"""Fused MoE GLU kernels match their eager references, forward and backward, and the form that reads each row's expert
+bias in the kernel matches the gathered add bit for bit.
 
 The variants run in one process because that is where a constexpr keyed to the wrong combine, or a compilation reused
 across two of them, shows.
@@ -29,6 +30,8 @@ DIM, ALPHA, LIMIT = 2880, 1.702, 7.0
 LARGE_NUMEL_MIN_GIB = 110
 STANDARD_PAIRS = ((GluCombine.silu(), silu_mul_eager), (GluCombine.gelu_tanh(), gelu_tanh_mul_eager))
 STANDARD_DTYPE_TOLS = ((torch.float32, 1e-4), (torch.bfloat16, 5e-2))
+# The expert-bias form at gpt-oss-20b's 32 local experts.
+BIAS_EXPERTS = 32
 
 
 def _fwd_bwd(fn, gate, up, *args):
@@ -264,14 +267,17 @@ def _compiled_binaries(kernel) -> int:
 
 def test_one_compile_serves_every_row_count():
     """The EP dispatch's row count changes every step, and its class (1, a multiple of 16, neither) must not select a
-    new binary."""
+    new binary, with the expert bias read in the kernel or not."""
     width = 704
     kernels = (fused_glu._glu_fwd_kernel, fused_glu._glu_bwd_kernel)
+    gate_bias, up_bias = (torch.randn(BIAS_EXPERTS, width, device="cuda", dtype=torch.bfloat16) for _ in range(2))
 
     def run(rows: int) -> None:
         gate = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         up = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         GluCombine.silu()(gate, up).sum().backward()
+        expert_ids = torch.randint(BIAS_EXPERTS, (rows,), device="cuda").sort().values
+        GluCombine.silu().with_expert_bias(gate, up, gate_bias, up_bias, expert_ids).sum().backward()
 
     # Start from an empty cache so a row count selecting its own binary shows as a new entry.
     for kernel in kernels:
@@ -289,6 +295,122 @@ def test_large_numel_int64_offset():
     n = 746_000  # 746000 * 2880 = 2,148,480,000 > 2**31 = 2,147,483,648.
     assert n * DIM > 2**31
     _check_clamped(GPTOSS, n, torch.bfloat16, LIMIT, 5e-2)
+
+
+BIAS_COMBINES = (
+    GluCombine.silu(),
+    GluCombine.gelu_tanh(),
+    GluCombine.clamped_silu(LIMIT),
+    GluCombine.clamped_silu(LIMIT, clamp_activated=True),
+    GluCombine.gptoss(ALPHA, LIMIT),
+)
+
+
+def _sorted_expert_ids(rows: int, skewed: bool, generator: torch.Generator) -> torch.Tensor:
+    """Local ids sorted as the grouped path hands them: every expert alike, or Zipf-skewed with every fourth expert
+    receiving no row."""
+    if not skewed:
+        return torch.arange(rows, device="cuda") * BIAS_EXPERTS // rows
+    weights = 1.0 / torch.arange(1, BIAS_EXPERTS + 1, device="cuda", dtype=torch.float32)
+    weights[3::4] = 0.0
+    return torch.multinomial(weights, rows, replacement=True, generator=generator).sort().values
+
+
+def _biased_operands(rows: int, dtype: torch.dtype, skewed: bool, seed: int) -> tuple[torch.Tensor, ...]:
+    """``(gate, up, gate_bias, up_bias, expert_ids, grad)``: scale-3 projections, scale-0.5 bias tables (so most sums
+    round, their exponents differing), sorted ids and a nonuniform upstream gradient."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    def draw(*shape: int, scale: float = 1.0) -> torch.Tensor:
+        return torch.randn(*shape, generator=generator, device="cuda", dtype=dtype) * scale
+
+    gate, up = draw(rows, DIM, scale=3.0), draw(rows, DIM, scale=3.0)
+    gate_bias, up_bias = draw(BIAS_EXPERTS, DIM, scale=0.5), draw(BIAS_EXPERTS, DIM, scale=0.5)
+    return gate, up, gate_bias, up_bias, _sorted_expert_ids(rows, skewed, generator), draw(rows, DIM)
+
+
+def _mismatches(got: torch.Tensor, want: torch.Tensor) -> str:
+    differ = got != want
+    worst = (got.float() - want.float()).abs().max().item() if differ.any() else 0.0
+    return f"{int(differ.sum())}/{got.numel()} differ, max |diff| {worst:.3g}"
+
+
+def _gathered_then_read(combine, gate, up, gate_bias, up_bias, expert_ids, grad) -> list[tuple[torch.Tensor, ...]]:
+    """``(out, dgate, dup)`` with the bias rows gathered and added before the combine, then with them read in the
+    kernel."""
+    results = []
+    for read_in_kernel in (False, True):
+        gate_in, up_in = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+        if read_in_kernel:
+            out = combine.with_expert_bias(gate_in, up_in, gate_bias, up_bias, expert_ids)
+        else:
+            out = combine(gate_in + gate_bias.index_select(0, expert_ids), up_in + up_bias.index_select(0, expert_ids))
+        out.backward(grad)
+        results.append((out.detach(), gate_in.grad, up_in.grad))
+    return results
+
+
+def _unrounded(combine, gate, up, gate_bias, up_bias, expert_ids, grad) -> tuple[torch.Tensor, ...]:
+    """``(out, dgate, dup)`` with each sum left in fp32, as a kernel that skipped the round would see it, cast back to
+    the operands' dtype as the kernel's stores would."""
+    gate_in, up_in = gate.float().requires_grad_(True), up.float().requires_grad_(True)
+    out = combine(gate_in + gate_bias.float()[expert_ids], up_in + up_bias.float()[expert_ids])
+    out.backward(grad.float())
+    return tuple(t.to(gate.dtype) for t in (out.detach(), gate_in.grad, up_in.grad))
+
+
+def _report(results: tuple[torch.Tensor, ...], reference: tuple[torch.Tensor, ...]) -> str:
+    pairs = zip(("out", "dgate", "dup"), results, reference, strict=True)
+    return "; ".join(f"{name} {_mismatches(got, want)}" for name, got, want in pairs)
+
+
+def test_expert_bias_read_in_the_kernel_is_bit_identical_to_the_gathered_add(combine, dtype, skewed):
+    """The kernel rounds each sum to the operands' dtype where torch's add does, then runs the same combine, so the
+    output and both gradients agree bit for bit, the rows beside an empty expert included."""
+    for rows in (1, 333, 4099):
+        gathered, read = _gathered_then_read(combine, *_biased_operands(rows, dtype, skewed, seed=rows))
+        report = _report(read, gathered)
+        print(f"  {combine.name} [{dtype}] skewed={skewed} rows={rows}: {report}")
+        assert all(torch.equal(got, want) for got, want in zip(read, gathered, strict=True)), report
+
+
+def test_the_bias_sum_rounds_before_the_clamps():
+    """Raw 6.5 plus a bias of 0.5078125 sums to 7.0078125 in fp32, which bf16 rounds to the bound 7.0 itself, where the
+    clamp passes the gradient; left in fp32 the sum is past the bound and the gradient is zero. The forward clamps to
+    7 either way, so only the gradients show the round. 6.96875 and 7.03125, the bound's bf16 neighbours, pin its
+    sides with an exact sum."""
+    combine = GluCombine.gptoss(ALPHA, LIMIT)
+    raw = torch.tensor([6.5, -6.5, 6.96875, 7.03125, -6.96875, -7.03125, 6.5, 0.75], device="cuda")
+    offset = torch.tensor([0.5078125, -0.5078125, 0.0, 0.0, 0.0, 0.0, 0.53125, 0.0], device="cuda")
+    gate = raw.repeat(4, 1).to(torch.bfloat16)
+    bias = offset.repeat(2, 1).to(torch.bfloat16)
+    expert_ids = torch.tensor([0, 0, 1, 1], device="cuda")
+    grad = torch.linspace(0.5, 2.0, gate.numel(), device="cuda").view_as(gate).to(torch.bfloat16)
+    operands = (gate, gate.clone(), bias, bias.clone(), expert_ids, grad)
+    gathered, read = _gathered_then_read(combine, *operands)
+    _, unrounded_dgate, unrounded_dup = _unrounded(combine, *operands)
+    report = _report(read, gathered)
+    print(f"  bound case: {report}")
+    assert all(torch.equal(got, want) for got, want in zip(read, gathered, strict=True)), report
+    _, dgate, dup = read
+    # Column 0 rounds onto +7 for gate and up, column 1 onto -7 for up (the gate has no lower clamp).
+    assert (dgate[:, 0] != 0).all() and (unrounded_dgate[:, 0] == 0).all(), (dgate[:, 0], unrounded_dgate[:, 0])
+    assert (dup[:, :2] != 0).all() and (unrounded_dup[:, :2] == 0).all(), (dup[:, :2], unrounded_dup[:, :2])
+
+
+def test_dropping_the_round_would_fail_the_bit_identity_check():
+    """The negative control of the bit-identity check: on random bf16 operands, sums left in fp32 move outputs and
+    gradients, so a kernel that skipped the round would not pass it."""
+    combine = GluCombine.gptoss(ALPHA, LIMIT)
+    operands = _biased_operands(4099, torch.bfloat16, skewed=False, seed=7)
+    gathered, read = _gathered_then_read(combine, *operands)
+    unrounded = _unrounded(combine, *operands)
+    print(f"  read in kernel vs gathered: {_report(read, gathered)}")
+    print(f"  unrounded vs gathered:      {_report(unrounded, gathered)}")
+    assert all(torch.equal(got, want) for got, want in zip(read, gathered, strict=True))
+    assert all((got != want).any() for got, want in zip(unrounded, gathered, strict=True)), (
+        "an unrounded sum matched the rounded one everywhere, so the bit-identity check cannot see a dropped round"
+    )
 
 
 @gpu_test_main(exact_world_size=1, prefix="fused_glu", partial_state=False)
@@ -344,6 +466,24 @@ def run(ctx) -> dict:
         test_up_plus_one_is_all_that_separates_the_two_pre_activation_variants,
     )
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
+    for combine in BIAS_COMBINES:
+        for dtype in (torch.float32, torch.bfloat16):
+            for skewed in (False, True):
+                routing = "skewed" if skewed else "balanced"
+                record_check(
+                    checks,
+                    f"expert_bias_read_in_the_kernel_is_bit_identical_to_the_gathered_add[{combine.name}-{dtype}-"
+                    f"{routing}]",
+                    lambda: test_expert_bias_read_in_the_kernel_is_bit_identical_to_the_gathered_add(
+                        combine, dtype, skewed
+                    ),
+                )
+    record_check(checks, "the_bias_sum_rounds_before_the_clamps", test_the_bias_sum_rounds_before_the_clamps)
+    record_check(
+        checks,
+        "dropping_the_round_would_fail_the_bit_identity_check",
+        test_dropping_the_round_would_fail_the_bit_identity_check,
+    )
     record_check(
         checks, "the_switch_runs_every_combine_eagerly_on_cuda", test_the_switch_runs_every_combine_eagerly_on_cuda
     )

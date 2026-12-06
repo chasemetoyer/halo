@@ -322,7 +322,8 @@ class EPExpertComputeMixin:
         lowp: bool = True,
     ) -> torch.Tensor:
         """Grouped GEMM at this layer's quantization format; ``lowp=False`` keeps bf16 (the LoRA adapters).
-        Expert biases go through ``MoEExpertBiasGather``, never a fused bias."""
+        No bias epilogue: an expert bias is added outside the GEMM, gathered by ``MoEExpertBiasGather`` or read by
+        expert id in the activation kernel."""
         return expert_gemm(
             mat_a,
             mat_b,
