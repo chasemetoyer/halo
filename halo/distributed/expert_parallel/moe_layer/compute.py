@@ -21,9 +21,16 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import (
     MoEGatherPermute,
     MoEWeightedUnpermute,
+    replayed_gather_permute,
+    replayed_weighted_unpermute,
     warm_permute_kernels,
 )
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    replayed_sort_routing,
+    sort_routing_by_expert,
+    warm_route_sort_kernels,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -37,6 +44,8 @@ _WARMUP_TOKENS = 16
 
 # Base expert GEMM products kept by a first pass and replayed by its recompute, since process start.
 _gemm_replay_counts = {"kept": 0, "replayed": 0}
+# Whole expert blocks (sort to unpermute) kept by a first pass and replayed by its recompute, since process start.
+_expert_block_replay_counts = {"kept": 0, "replayed": 0}
 
 
 def gemm_replay_counts() -> dict[str, int]:
@@ -44,15 +53,15 @@ def gemm_replay_counts() -> dict[str, int]:
     return dict(_gemm_replay_counts)
 
 
-def _replays_base_gemm(base: torch.Tensor, weight: torch.Tensor, x: torch.Tensor) -> bool:
+def expert_block_replay_counts() -> dict[str, int]:
+    """Expert blocks the reentrant checkpoint kept and replayed whole so far in this process."""
+    return dict(_expert_block_replay_counts)
+
+
+def _replays_base_gemm(base: torch.Tensor, out_dtype: torch.dtype, x: torch.Tensor, fraction: float) -> bool:
     """Whether a base projection may replay: a frozen bf16 weight computing in bf16 on CUDA, with the replay's memory
     share set."""
-    return (
-        not base.requires_grad
-        and base.dtype == weight.dtype == torch.bfloat16
-        and x.is_cuda
-        and moe_gemm_replay_memory_fraction() > 0
-    )
+    return not base.requires_grad and base.dtype == out_dtype == torch.bfloat16 and x.is_cuda and fraction > 0
 
 
 @functools.cache
@@ -60,12 +69,12 @@ def _device_total_memory(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).total_memory
 
 
-def _fits_gemm_replay_budget(output: torch.Tensor) -> bool:
+def _fits_gemm_replay_budget(output: torch.Tensor, fraction: float) -> bool:
     """Whether the device's allocated total, ``output`` included, sits within the replay's share of its memory. Reads
     the nested stats, as ``memory_allocated`` flattens and sorts every allocator counter on each call of a CPU-bound
     step."""
     allocated = torch.cuda.memory_stats_as_nested_dict(output.device)["allocated_bytes"]["all"]["current"]
-    return allocated <= moe_gemm_replay_memory_fraction() * _device_total_memory(output.device)
+    return allocated <= fraction * _device_total_memory(output.device)
 
 
 class EPExpertComputeMixin:
@@ -288,9 +297,14 @@ class EPExpertComputeMixin:
         recv_counts: tuple[int, ...] | None,
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
-        so the FFN casts its weights to ``output_dtype``."""
+        so the FFN casts its weights to ``output_dtype``. A reentrant checkpoint's recompute replays the block its
+        first pass kept (:meth:`_replay_experts_grouped`)."""
+        block = self._expert_block_slot(tokens, output_dtype)
+        if block is not None and "output" in block:
+            return self._replay_experts_grouped(tokens, experts, weights, output_dtype, block)
+        sort_keep = {} if block is not None and "pending" in block else None
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
+            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts, keep=sort_keep)
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
@@ -299,11 +313,94 @@ class EPExpertComputeMixin:
             )
 
         expert_out = expert_out.to(output_dtype).contiguous()
-        if expert_bias is not None:
-            return MoEWeightedUnpermute.apply(
-                expert_out, sorted_weights.to(output_dtype), sorted_token_idx, inv_map, expert_bias, sorted_expert_ids
+        bias_args = () if expert_bias is None else (expert_bias, sorted_expert_ids)
+        out = MoEWeightedUnpermute.apply(
+            expert_out, sorted_weights.to(output_dtype), sorted_token_idx, inv_map, *bias_args
+        )
+        if sort_keep is not None:
+            self._keep_expert_block(block, sort_keep, out)
+        return out
+
+    def _expert_block_slot(self, tokens: torch.Tensor, output_dtype: torch.dtype) -> dict | None:
+        """This call's expert-block replay slot: the recompute's (None where its first pass made none), or a pending one
+        the no-grad first pass fills. None off a reentrant checkpoint, under lowp, at ``ep_size > 1`` and where the
+        family names no replayable projections."""
+        scope = active_recompute_scope()
+        lowp = self._lowp is not None and self._lowp.enabled
+        if scope is None or not scope.grad_enabled or lowp or self.ep_size != 1 or not tokens.is_cuda:
+            return None
+        if scope.is_recompute:
+            return scope.find_slot(self, "expert_block_replay")
+        if torch.is_grad_enabled():
+            return None
+        fraction = moe_gemm_replay_memory_fraction()
+        attrs = self._expert_block_replay_attrs(tokens, output_dtype)
+        if not attrs or not all(_replays_base_gemm(getattr(self, a), output_dtype, tokens, fraction) for a in attrs):
+            return None
+        slot = scope.slot(self, "expert_block_replay")
+        slot.update(pending=True, gemms=len(attrs), kept_before=_gemm_replay_counts["kept"], fraction=fraction)
+        return slot
+
+    def _expert_block_replay_attrs(self, tokens: torch.Tensor, output_dtype: torch.dtype) -> tuple[str, ...]:
+        """The base projections a replayed expert block attaches, each through :meth:`_expert_base_proj`; empty where
+        the family's block does not replay."""
+        return ()
+
+    def _keep_expert_block(self, block: dict, sort_keep: dict, out: torch.Tensor) -> None:
+        """Keep the block's sort and output for the recompute when every base product it ran was kept and the output
+        fits the replay's memory share; a block kept in part recomputes, replaying only its kept products."""
+        del block["pending"]
+        kept = _gemm_replay_counts["kept"] - block.pop("kept_before")
+        if kept == block["gemms"] and sort_keep and _fits_gemm_replay_budget(out, block["fraction"]):
+            block.update(sort=sort_keep, output=out)
+            _expert_block_replay_counts["kept"] += 1
+
+    def _replay_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        block: dict,
+    ) -> torch.Tensor:
+        """The kept block attached to the graph with each stock backward: sort, permute, combine and unpermute run no
+        kernel, the base products replay, and no backward reads the placeholders standing in for the permuted rows and
+        the combine's output. Raises when a base product was not replayed, as its GEMM would have read a placeholder."""
+        replayed_before = _gemm_replay_counts["replayed"]
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = replayed_sort_routing(
+            experts, weights, self.experts_per_rank, block["sort"]
+        )
+        sorted_tokens = replayed_gather_permute(tokens, sorted_token_idx, inv_map)
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            expert_out, expert_bias = self._replay_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+        replayed = _gemm_replay_counts["replayed"] - replayed_before
+        if replayed != block["gemms"]:
+            raise RuntimeError(
+                f"{type(self).__name__}: the expert-block replay attached {replayed} of its {block['gemms']} kept base "
+                f"products, so a GEMM read the unread placeholder rows. The recompute must find every product "
+                f"_expert_base_proj kept for this block."
             )
-        return MoEWeightedUnpermute.apply(expert_out, sorted_weights.to(output_dtype), sorted_token_idx, inv_map)
+        bias_args = () if expert_bias is None else (expert_bias, sorted_expert_ids)
+        _expert_block_replay_counts["replayed"] += 1
+        return replayed_weighted_unpermute(
+            block.pop("output"),
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            *bias_args,
+        )
+
+    def _replay_expert_ffn(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """:meth:`_grouped_expert_ffn_for_unpermute` over unread ``sorted_tokens`` with every base product replayed; a
+        family naming :meth:`_expert_block_replay_attrs` implements it."""
+        raise NotImplementedError(f"{type(self).__name__} names no replayable expert block.")
 
     def _grouped_expert_ffn_for_unpermute(
         self,
@@ -341,13 +438,14 @@ class EPExpertComputeMixin:
         weights: torch.Tensor,
         *,
         recv_counts: tuple[int, ...] | None,
+        keep: dict | None = None,
     ):
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
-        counts size the sort, so it reads nothing back from the device."""
+        counts size the sort, so it reads nothing back from the device. ``keep`` receives the sort for a replay."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
+            experts, weights, self.experts_per_rank, counts, keep=keep
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
@@ -377,7 +475,10 @@ class EPExpertComputeMixin:
         weight = base.to(out_dtype)
         scope = active_recompute_scope()
         lowp = self._lowp is not None and self._lowp.enabled
-        if scope is None or not scope.grad_enabled or lowp or not _replays_base_gemm(base, weight, x):
+        if scope is None or not scope.grad_enabled or lowp:
+            return self._grouped_mm(x, weight, offs=offs)
+        fraction = moe_gemm_replay_memory_fraction()
+        if not _replays_base_gemm(base, out_dtype, x, fraction):
             return self._grouped_mm(x, weight, offs=offs)
         if scope.is_recompute:
             slot = scope.find_slot(self, f"gemm_replay:{weight_attr}")
@@ -389,7 +490,7 @@ class EPExpertComputeMixin:
         # A grad-enabled first pass is the kernel warm-up or a non-reentrant checkpoint, which saves its own tensors.
         if not torch.is_grad_enabled():
             slot = scope.slot(self, f"gemm_replay:{weight_attr}")
-            if _fits_gemm_replay_budget(out):
+            if _fits_gemm_replay_budget(out, fraction):
                 slot["output"] = out
                 _gemm_replay_counts["kept"] += 1
         return out

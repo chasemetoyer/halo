@@ -160,6 +160,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
         activation can read the gate and up biases (:meth:`_uses_fused_bias_glu`), it takes them by expert id, and
         neither is gathered to ``[rows, M]``."""
         down = self._grouped_expert_ffn_without_down_bias(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+        return self._add_down_bias(down, sorted_expert_ids)
+
+    def _add_down_bias(self, down: torch.Tensor, sorted_expert_ids: torch.Tensor) -> torch.Tensor:
         bias = getattr(self, "down_proj_bias", None)
         # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
         return down if bias is None else down + MoEExpertBiasGather.apply(bias, sorted_expert_ids)
@@ -170,15 +173,41 @@ class EPGptOssMoELayer(EPMoELayerBase):
         offs: torch.Tensor,
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
+        *,
+        replay: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Defer a frozen compute-dtype ``down_proj_bias`` to :class:`MoEWeightedUnpermute`, saving its gather and
-        elementwise add."""
+        elementwise add. ``replay`` runs the fused combine as an unread placeholder (:meth:`_replay_expert_ffn`)."""
         down_bias = getattr(self, "down_proj_bias", None)
         if not self._uses_fused_unpermute_bias(sorted_tokens, down_bias, output_dtype):
-            return self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype), None
+            down = self._grouped_expert_ffn_without_down_bias(
+                sorted_tokens, offs, sorted_expert_ids, output_dtype, replay=replay
+            )
+            return self._add_down_bias(down, sorted_expert_ids), None
         return self._grouped_expert_ffn_without_down_bias(
-            sorted_tokens, offs, sorted_expert_ids, output_dtype
+            sorted_tokens, offs, sorted_expert_ids, output_dtype, replay=replay
         ), down_bias
+
+    def _expert_block_replay_attrs(self, tokens: torch.Tensor, output_dtype: torch.dtype) -> tuple[str, ...]:
+        """Gate, up and down, where the fused combine reads the gate and up biases and no expert adapter runs: every
+        consumer of the permuted rows and of the combine's output is then a base projection."""
+        gate_bias, up_bias = self._gate_up_biases()
+        attrs = (*self._deinterleaved_gate_up_attrs(), "down_proj")
+        adapted = self._expert_adapters_enabled and not self._expert_lora_attrs.isdisjoint(attrs)
+        if adapted or not self._uses_fused_bias_glu(tokens, gate_bias, up_bias, output_dtype):
+            return ()
+        return attrs
+
+    def _replay_expert_ffn(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self._grouped_expert_ffn_for_unpermute(
+            sorted_tokens, offs, sorted_expert_ids, output_dtype, replay=True
+        )
 
     def _grouped_expert_ffn_without_down_bias(
         self,
@@ -186,13 +215,16 @@ class EPGptOssMoELayer(EPMoELayerBase):
         offs: torch.Tensor,
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
+        *,
+        replay: bool = False,
     ) -> torch.Tensor:
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate_bias, up_bias = self._gate_up_biases()
         if self._uses_fused_bias_glu(sorted_tokens, gate_bias, up_bias, output_dtype):
             gate = self._expert_proj(sorted_tokens, gate_attr, offs, output_dtype)
             up = self._expert_proj(sorted_tokens, up_attr, offs, output_dtype)
-            gated = self._gptoss_glu.with_expert_bias(gate, up, gate_bias, up_bias, sorted_expert_ids)
+            combine = self._gptoss_glu.replayed_with_expert_bias if replay else self._gptoss_glu.with_expert_bias
+            gated = combine(gate, up, gate_bias, up_bias, sorted_expert_ids)
         else:
             gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
             up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)

@@ -63,6 +63,13 @@ class _ReplayedGroupedMMFunction(Function):
         return (*_GroupedMMFunction.backward(ctx, grad_output), None)
 
 
+def unread_rows(shape: torch.Size | tuple[int, ...], like: torch.Tensor) -> torch.Tensor:
+    """A ``shape`` tensor of ``like``'s dtype and device backed by one uninitialized element: the forward value a
+    checkpoint replay attaches where no backward reads it (a frozen-weight GEMM operand, a permuted copy). Never fill
+    or read it."""
+    return torch.empty((), dtype=like.dtype, device=like.device).expand(shape)
+
+
 def grouped_mm(mat_a, mat_b, *, offs=None):
     return _GroupedMMFunction.apply(mat_a, mat_b, offs)
 
