@@ -10,14 +10,16 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import moe_gemm_replay_memory_fraction
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, replayed_grouped_mm
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -26,6 +28,15 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+
+
+def _fits_gemm_replay_budget(output: torch.Tensor) -> bool:
+    """Whether the device's allocated total, ``output`` included, sits within the replay's share of its memory."""
+    fraction = moe_gemm_replay_memory_fraction()
+    if fraction == 0 or not output.is_cuda:
+        return fraction > 0
+    total = torch.cuda.get_device_properties(output.device).total_memory
+    return torch.cuda.memory_allocated(output.device) <= fraction * total
 
 
 class EPExpertComputeMixin:
@@ -310,8 +321,25 @@ class EPExpertComputeMixin:
     def _expert_base_proj(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
-        """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it. A
+        reentrant checkpoint's no-grad first pass keeps the product while the device has room, and its recompute
+        replays it into the graph instead of running the GEMM again."""
+        weight = getattr(self, weight_attr).to(out_dtype)
+        scope = active_recompute_scope()
+        if scope is None or not scope.grad_enabled or (self._lowp is not None and self._lowp.enabled):
+            return self._grouped_mm(x, weight, offs=offs)
+        if scope.is_recompute:
+            slot = scope.find_slot(self, f"gemm_replay:{weight_attr}")
+            if slot is not None and "output" in slot:
+                return replayed_grouped_mm(x, weight, slot.pop("output"), offs=offs)
+            return self._grouped_mm(x, weight, offs=offs)
+        out = self._grouped_mm(x, weight, offs=offs)
+        # A grad-enabled first pass is the kernel warm-up or a non-reentrant checkpoint, which saves its own tensors.
+        if not torch.is_grad_enabled():
+            slot = scope.slot(self, f"gemm_replay:{weight_attr}")
+            if _fits_gemm_replay_budget(out):
+                slot["output"] = out
+        return out
 
     def _grouped_mm(
         self,

@@ -123,6 +123,16 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def moe_gemm_replay_memory_fraction() -> float:
+    """Share of device memory the allocated total may reach while a reentrant checkpoint's first pass keeps frozen
+    expert GEMM outputs for its recompute to replay; ``0`` turns the replay off."""
+    value = env_float("HALO_MOE_GEMM_REPLAY_MEMORY_FRACTION", 0.5)
+    if not 0 <= value < 1:
+        logger.warning(f"Ignoring HALO_MOE_GEMM_REPLAY_MEMORY_FRACTION={value!r} (expected [0, 1)); using 0.5.")
+        return 0.5
+    return value
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

@@ -47,5 +47,27 @@ class _GroupedMMFunction(Function):
         return grad_mat_a, grad_mat_b, None
 
 
+class _ReplayedGroupedMMFunction(Function):
+    """``grouped_mm`` whose product an earlier pass already computed: returns ``output`` and differentiates exactly as
+    :class:`_GroupedMMFunction` does, from the same saved operands."""
+
+    @staticmethod
+    def forward(ctx, mat_a, mat_b, offs, output):
+        if offs is not None:
+            offs = offs.to(torch.int32)
+        ctx.save_for_backward(mat_a, mat_b, offs)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (*_GroupedMMFunction.backward(ctx, grad_output), None)
+
+
 def grouped_mm(mat_a, mat_b, *, offs=None):
     return _GroupedMMFunction.apply(mat_a, mat_b, offs)
+
+
+def replayed_grouped_mm(mat_a, mat_b, output, *, offs=None):
+    """``output``, a no-grad ``grouped_mm(mat_a, mat_b, offs=offs)`` of the same operands, attached to the graph as
+    that product, so a checkpoint recompute skips the GEMM and the backward is unchanged."""
+    return _ReplayedGroupedMMFunction.apply(mat_a, mat_b, offs, output)

@@ -63,6 +63,17 @@ class RecomputeScope:
             slots.append({})
         return slots[index]
 
+    def find_slot(self, owner: object, name: str) -> dict | None:
+        """The recompute's :meth:`slot`, or ``None`` where the original pass made no such call (one that only some
+        checkpoint modes make), which leaves the cursor in place."""
+        key = (id(owner), name)
+        index = self._cursors.get(key, 0)
+        slots = self._slots.get(key, ())
+        if index >= len(slots):
+            return None
+        self._cursors[key] = index + 1
+        return slots[index]
+
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
         self._cursors.clear()
