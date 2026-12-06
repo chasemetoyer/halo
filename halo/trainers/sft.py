@@ -149,9 +149,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
         if (
             self.args.world_size == 1
-            and self.args.gradient_checkpointing
             and getattr(self.model.config, "model_type", None) == "gpt_oss"
             and getattr(self.model, "peft_config", None)
+            # EP installs the checkpoint functions and clears the HF training-args flag.
+            and any(
+                getattr(getattr(m, "_gradient_checkpointing_func", None), "_ep_scoped", False)
+                for m in self.model.modules()
+            )
         ):
             install_gpt_oss_projection_replay(self.model)
 
