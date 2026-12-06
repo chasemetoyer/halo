@@ -237,8 +237,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         return loss - forward_added * hf_loss_scale + target
 
     def _router_aux_loss_coef(self, model) -> float:
-        """The coef sits on a config that never changes during a run, so unwrap it once per model identity: reading
-        it per micro-batch walked the whole module tree three times (~10 ms at 1.2k modules)."""
+        """The coef sits on a config nothing mutates during a run, so unwrap it once per model identity: reading it
+        per micro-batch walked the whole module tree three times (~10 ms at 1.2k modules). A re-wrapped (new-identity)
+        model misses the identity check and re-reads."""
         cached_model, coef = getattr(self, "_aux_loss_coef_cache", (None, None))
         if cached_model is model:
             return coef
