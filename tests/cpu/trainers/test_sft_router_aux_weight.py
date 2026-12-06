@@ -7,6 +7,7 @@ from accelerate import Accelerator
 from datasets import Dataset
 from trl import SFTConfig
 
+import halo.trainers.sft as sft
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.offline_grpo import make_offline_tokenizer
@@ -118,6 +119,39 @@ def test_an_eval_batch_adds_the_aux_loss_at_its_coefficient(tmp_path, processes,
     loss, without_aux = losses
 
     assert loss - without_aux == pytest.approx(COEF * aux, rel=1e-4)
+
+
+def test_the_router_aux_coef_is_read_once_per_model_identity(tmp_path, monkeypatch):
+    """A per-micro-batch unwrap walked the whole module tree three times a call. A re-wrapped (new-identity) model
+    must miss the cache and re-read, and the cached value must keep the step loss unchanged."""
+    trainer = _trainer(tmp_path, 1, monkeypatch)
+    row = _row(trainer)
+    count = torch.tensor(int((row["labels"][:, 1:] != LABEL_IGNORE_INDEX).sum()))
+    trainer.current_gradient_accumulation_steps = 1
+
+    reads = 0
+    unwrap = sft.base_transformers_model
+
+    def counting(model):
+        nonlocal reads
+        reads += 1
+        return unwrap(model)
+
+    monkeypatch.setattr(sft, "base_transformers_model", counting)
+
+    first = float(trainer.training_step(trainer.model, dict(row), count))
+    assert reads == 1, "the first step reads the coef once"
+    second = float(trainer.training_step(trainer.model, dict(row), count))
+    assert reads == 1, "a warm cache hit must not unwrap again"
+    assert first == second
+
+    class Rewrap(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.module = inner
+
+    assert trainer._router_aux_loss_coef(Rewrap(trainer.model)) == COEF
+    assert reads == 2, "a new model identity re-reads the config"
 
 
 def test_without_the_rescale_the_aux_loss_weighs_processes_times_window(tmp_path, monkeypatch):

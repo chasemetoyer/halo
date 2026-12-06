@@ -224,7 +224,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         aux = outputs.get("aux_loss") if isinstance(outputs, dict) else None
         if aux is None or num_items_in_batch is None:
             return loss
-        weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
+        weighted = self._router_aux_loss_coef(model) * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
         target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
         # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.
@@ -235,6 +235,17 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             hf_loss_scale = self.accelerator.num_processes // self.get_tp_size()
         return loss - forward_added * hf_loss_scale + target
+
+    def _router_aux_loss_coef(self, model) -> float:
+        """The coef sits on a config nothing mutates during a run, so unwrap it once per model identity: reading it
+        per micro-batch walked the whole module tree three times (~10 ms at 1.2k modules). A re-wrapped (new-identity)
+        model misses the identity check and re-reads."""
+        cached_model, coef = getattr(self, "_aux_loss_coef_cache", (None, None))
+        if cached_model is model:
+            return coef
+        coef = require_router_aux_loss_coef(base_transformers_model(model).config)
+        self._aux_loss_coef_cache = (model, coef)
+        return coef
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
