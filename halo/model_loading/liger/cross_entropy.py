@@ -15,14 +15,17 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.deferred_cross_entropy import deferred_cross_entropy, warm_deferred_cross_entropy_kernels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_TORCH_FOR_CAUSAL_LM_LOSS = loss_utils.ForCausalLMLoss
 
 
 @functools.lru_cache(maxsize=1)
@@ -87,9 +90,94 @@ _LOSS_UTILS_NN = _AttributeOverride(
 )
 
 
+def deferred_for_causal_lm_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor | None,
+    vocab_size: int,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    shift_labels: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """Drop-in ``transformers.loss.loss_utils.ForCausalLMLoss`` that runs Liger-equivalent fp32 cross-entropy
+    directly from CUDA bfloat16 logits when eligible, skipping the ``[N, V]`` fp32 copy and cast-back."""
+    if (
+        loss_utils.nn is not _LOSS_UTILS_NN
+        or not logits.is_cuda
+        or logits.dtype != torch.bfloat16
+        or kwargs
+        or logits.ndim < 2
+        or logits.shape[-1] != vocab_size
+        or logits.stride(-1) != 1
+        or (labels is None and shift_labels is None)
+    ):
+        return _TORCH_FOR_CAUSAL_LM_LOSS(
+            logits,
+            labels,
+            vocab_size,
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            shift_labels=shift_labels,
+            **kwargs,
+        )
+    try:
+        logits_2d = logits.view(-1, vocab_size)
+    except RuntimeError:
+        return _TORCH_FOR_CAUSAL_LM_LOSS(
+            logits,
+            labels,
+            vocab_size,
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            shift_labels=shift_labels,
+            **kwargs,
+        )
+    if shift_labels is None:
+        padded = F.pad(labels, (0, 1), value=ignore_index)
+        shift_labels = padded[..., 1:]
+    flat_targets = shift_labels.reshape(-1)
+    if flat_targets.device != logits_2d.device:
+        flat_targets = flat_targets.to(logits_2d.device)
+    if flat_targets.shape[0] != logits_2d.shape[0]:
+        return _TORCH_FOR_CAUSAL_LM_LOSS(
+            logits,
+            labels,
+            vocab_size,
+            num_items_in_batch=num_items_in_batch,
+            ignore_index=ignore_index,
+            shift_labels=shift_labels,
+            **kwargs,
+        )
+    reduction = "sum" if num_items_in_batch is not None else "mean"
+    loss = deferred_cross_entropy(logits_2d, flat_targets, ignore_index=ignore_index, reduction=reduction)
+    if reduction == "sum":
+        if torch.is_tensor(num_items_in_batch):
+            num_items_in_batch = num_items_in_batch.to(loss.device)
+        loss = loss / num_items_in_batch
+    return loss
+
+
+def _warm_deferred_cross_entropy(model: nn.Module) -> None:
+    """Compile deferred CE kernels once at model load when a CUDA bfloat16 output head is present."""
+    base = base_transformers_model(model)
+    get_head = getattr(base, "get_output_embeddings", None)
+    head = get_head() if callable(get_head) else None
+    weight = getattr(head, "weight", None)
+    if weight is None or weight.is_meta or weight.device.type != "cuda" or weight.dtype != torch.bfloat16:
+        return
+    vocab_size = int(getattr(head, "out_features", weight.shape[0]))
+    warm_deferred_cross_entropy_kernels(vocab_size, weight.device)
+
+
 def patch_loss_utils_cross_entropy() -> None:
-    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
+    """Route ``transformers.loss.loss_utils``' cross-entropy and causal-LM loss through Liger / deferred bf16 CE.
+    Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+    loss_utils.ForCausalLMLoss = deferred_for_causal_lm_loss
+    for loss_type, fn in list(loss_utils.LOSS_MAPPING.items()):
+        if fn is _TORCH_FOR_CAUSAL_LM_LOSS:
+            loss_utils.LOSS_MAPPING[loss_type] = deferred_for_causal_lm_loss
+    register_kernel_warmup(_warm_deferred_cross_entropy)
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
