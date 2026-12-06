@@ -25,8 +25,8 @@ RUN_TREE, BASE_TREE = "/tmp/halo-run", "/tmp/halo-base"
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 # Hard caps per container: past them Modal stops the container and its bill.
 CPU_TIER_TIMEOUT_S, GPU_TIER_TIMEOUT_S, FULL_MODEL_TIMEOUT_S = 225 * 60, 90 * 60, 150 * 60
-# One xdist worker per core: the whole CPU tier is about 2.3 hours of pytest on 16. Modal accepted 32- and 64-core
-# requests but placed neither.
+# One xdist worker per core: the whole CPU tier is 2.3 to over 3 hours of pytest on 16, which --cpu-shards splits.
+# Modal accepted 32- and 64-core requests but placed neither.
 CPU_TIER_CORES = 16
 # Tiers that read the base tree: the CPU tiers classify their failures by it, the A/B measures it.
 NEEDS_BASE = {"cpu", "cpu-targeted", "full-model"}
@@ -108,13 +108,15 @@ def read_json(path: Path, missing: str) -> dict:
     secrets=[hub_secret],
     timeout=CPU_TIER_TIMEOUT_S,
 )
-def cpu_tier(run: str, revision: str, targeted_only: bool = False) -> dict:
+def cpu_tier(run: str, revision: str, targeted_only: bool = False, shard: str = "") -> dict:
     staged = {"staged_tree": stage_tree(run, "tree.tar.gz", RUN_TREE)}
     staged["staged_base_tree"] = stage_tree(run, "base.tar.gz", BASE_TREE)
     out = f"{VOLUME_ROOT}/runs/{run}/{'cpu-targeted' if targeted_only else 'cpu'}"
+    out += f"/shard-{shard.replace('/', '-of-')}" if shard else ""
     # Modal's sandbox starts the ephemeral ports at 16000, under the floor of Halo's test-port pool.
     arguments = ["cpu", "--revision", revision, "--base-tree", BASE_TREE, "--widen-port-range"]
     arguments += ["--workers", str(CPU_TIER_CORES), *(["--targeted-only"] if targeted_only else [])]
+    arguments += ["--shard", shard] if shard else []
     # The Hub seed stays on the container's disk, where the CPU tier reads it without the Volume's file locking.
     run_module("competition.gpt_oss_glu_bias.checks", arguments, out, {"HF_HOME": "/tmp/hf"})
     return staged | read_json(Path(out, "summary.json"), "the checks wrote no summary")
@@ -184,15 +186,19 @@ def describe(step: dict) -> str:
 
 
 @app.local_entrypoint()
-def main(tiers: str = "cpu,gpu", base: str = "", seq: str = "", repeats: str = "") -> None:
+def main(tiers: str = "cpu,gpu", base: str = "", seq: str = "", repeats: str = "", cpu_shards: int = 1) -> None:
     """``--seq`` (comma-separated lengths) and ``--repeats`` (timed launches a side) set the full-model A/B, each the
-    driver's default when omitted; ``--repeats 0`` runs only its probe and adapter-gradient launches."""
+    driver's default when omitted; ``--repeats 0`` runs only its probe and adapter-gradient launches. ``--cpu-shards N``
+    splits the whole CPU tier over N containers, each classifying its own failures, so a preemption restarts one slice
+    rather than the whole tier."""
     chosen = tiers.split(",")
     if NEEDS_BASE & set(chosen) and not base:
         raise SystemExit(f"tiers {sorted(NEEDS_BASE & set(chosen))} read the base tree: pass --base <commit>")
     driver_args = [*(["--seq", *seq.split(",")] if seq else []), *(["--repeats", repeats] if repeats else [])]
     if driver_args and "full-model" not in chosen:
         raise SystemExit("--seq and --repeats set the full-model A/B: add full-model to --tiers")
+    if cpu_shards < 1 or (cpu_shards > 1 and "cpu" not in chosen):
+        raise SystemExit("--cpu-shards N splits the whole CPU tier: pass N >= 1 and add cpu to --tiers")
     commit, tree = git("rev-parse", "HEAD"), worktree_tree()
     run = f"{datetime.datetime.now(datetime.UTC):%Y%m%dT%H%M%SZ}-{tree[:8]}"
     revision = f"candidate: commit {commit} plus the worktree, tree {tree}"
@@ -204,8 +210,15 @@ def main(tiers: str = "cpu,gpu", base: str = "", seq: str = "", repeats: str = "
             upload.put_file(io.BytesIO(commit_archive(base_commit)), f"/runs/{run}/base.tar.gz")
             revision += f"; base: commit {base_commit}, tree {base_tree}"
     say(f"run {run}: {revision}")
+    # One call per tier, or per shard of the whole CPU tier, each named as its summary lines are.
+    shards = {"cpu": [f"{index}/{cpu_shards}" for index in range(cpu_shards)]} if cpu_shards > 1 else {}
     options = {"full-model": {"driver_args": driver_args}}
-    calls = {tier: TIERS[tier][0].spawn(run, revision, **TIERS[tier][1], **options.get(tier, {})) for tier in chosen}
+    calls = {}
+    for tier in chosen:
+        function, fixed = TIERS[tier]
+        for shard in shards.get(tier, [""]):
+            name, extra = (f"{tier}[{shard}]", {"shard": shard}) if shard else (tier, options.get(tier, {}))
+            calls[name] = function.spawn(run, revision, **fixed, **extra)
     for tier, call in calls.items():
         summary = call.get()
         for key, expected in (("staged_tree", tree), ("staged_base_tree", base_tree)):

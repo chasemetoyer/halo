@@ -1,5 +1,6 @@
 """The checks behind the gpt-oss expert-bias verdict, run from a Halo tree inside a Halo image. ``cpu`` runs ruff and
-the whole CPU tier (the targeted tests alone with ``--targeted-only``), then, given ``--base-tree``, the same ruff over
+the whole CPU tier (one pytest-shard slice of it with ``--shard i/N``, the targeted tests alone with
+``--targeted-only``), then, given ``--base-tree``, the same ruff over
 the base and every failing test again on both trees: a failure the base shares belongs to the base or the host. ``gpu``
 runs the single-GPU tests that pin the fused activation and gpt-oss's expert biases, then the benchmark. Each step logs
 to ``--out``, and ``summary.json`` is rewritten after every step. From the tree's root:
@@ -126,11 +127,13 @@ def widen_port_range() -> dict:
     return {"name": "port-range", "before": before, "after": PORT_RANGE.read_text().split()}
 
 
-def pytest_step(out: Path, name: str, targets: list[str], workers: int, tree: Path = REPO_ROOT) -> tuple[dict, dict]:
-    """One pytest run of ``targets`` from ``tree`` under ``-m cpu``; returns the step, with its totals, and every
-    testcase's outcome."""
+def pytest_step(
+    out: Path, name: str, targets: list[str], workers: int, tree: Path = REPO_ROOT, options: tuple[str, ...] = ()
+) -> tuple[dict, dict]:
+    """One pytest run of ``targets`` from ``tree`` under ``-m cpu``, with ``options`` added; returns the step, with its
+    totals, and every testcase's outcome."""
     report = out / f"{name}.xml"
-    command = ["pytest", "-m", "cpu", *targets, "-ra", f"--junitxml={report}", "-n", str(workers)]
+    command = ["pytest", "-m", "cpu", *targets, *options, "-ra", f"--junitxml={report}", "-n", str(workers)]
     step = run_step(out, name, command, timeout=PYTEST_TIMEOUT_S, tree=tree)
     outcomes = junit_outcomes(report, tree) if report.exists() else {}
     step["junit"] = totals(outcomes) if outcomes else None
@@ -153,11 +156,20 @@ def classify(failing: list[str], candidate: dict[str, str], base: dict[str, str]
     return verdicts
 
 
+def pytest_shard_options(shard: str) -> tuple[str, ...]:
+    """pytest-shard's options for ``i/N``: the i-th (0-based) of N disjoint slices of the collected tests, split by a
+    hash of each test's node id, so N containers given 0/N to N-1/N run every test once."""
+    index, count = (int(part) for part in shard.split("/"))
+    if not 0 <= index < count:
+        raise ValueError(f"--shard {shard}: the index must lie in [0, {count})")
+    return (f"--shard-id={index}", f"--num-shards={count}")
+
+
 def cpu_steps(
-    out: Path, workers: int, base_tree: Path | None, widen_ports: bool, targeted_only: bool
+    out: Path, workers: int, base_tree: Path | None, widen_ports: bool, targeted_only: bool, shard: str | None = None
 ) -> Iterator[dict]:
-    """Ruff over the tree and the base, the Hub files the tier reads, the whole tier or the targeted tests alone, then
-    every failing test rerun on both trees and classified."""
+    """Ruff over the tree and the base, the Hub files the tier reads, the whole tier (or its ``shard``, ``i/N``) or the
+    targeted tests alone, then every failing test rerun on both trees and classified."""
     for name, command in LINT_STEPS:
         yield run_step(out, name, command, timeout=600)
         if base_tree is not None:
@@ -168,7 +180,8 @@ def cpu_steps(
     if targeted_only:
         step, outcomes = pytest_step(out, "cpu-targeted", list(TARGETED_CPU_TESTS), workers)
     else:
-        step, outcomes = pytest_step(out, "cpu-tier", ["tests/cpu"], workers)
+        options = pytest_shard_options(shard) if shard else ()
+        step, outcomes = pytest_step(out, "cpu-tier", ["tests/cpu"], workers, options=options)
     targeted = {test: outcome for test, outcome in outcomes.items() if test.startswith(TARGETED_CPU_TESTS)}
     step["targeted"] = totals(targeted) if targeted else None
     yield step
@@ -215,7 +228,10 @@ def main() -> None:
         help="move this container's ephemeral ports to Linux's default before the CPU tier; never on a shared host",
     )
     parser.add_argument("--targeted-only", action="store_true", help="run the targeted CPU tests, not the whole tier")
+    parser.add_argument("--shard", help="i/N: run the i-th (0-based) of N pytest-shard slices of the whole CPU tier")
     args = parser.parse_args()
+    if args.shard and (args.tier != "cpu" or args.targeted_only):
+        parser.error("--shard slices the whole CPU tier: it takes the cpu tier without --targeted-only")
     args.out.mkdir(parents=True, exist_ok=True)
 
     summary = {"tier": args.tier, "revision": args.revision, "halo": verify_halo_from(REPO_ROOT), "steps": []}
@@ -225,7 +241,9 @@ def main() -> None:
     else:
         if args.base_tree is not None:
             summary["base_halo"] = verify_halo_from(args.base_tree)
-        steps = cpu_steps(args.out, args.workers, args.base_tree, args.widen_port_range, args.targeted_only)
+        steps = cpu_steps(
+            args.out, args.workers, args.base_tree, args.widen_port_range, args.targeted_only, args.shard
+        )
     for step in steps:
         summary["steps"].append(step)
         (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
