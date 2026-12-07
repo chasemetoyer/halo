@@ -4,12 +4,14 @@ savings run in ``tests/gpu/kernels/test_deferred_cross_entropy.py``."""
 
 import pytest
 import torch
+from transformers import PreTrainedModel
 from transformers.loss import loss_utils
 
 from halo.kernels.deferred_cross_entropy import deferred_cross_entropy, warm_deferred_cross_entropy_kernels
 from halo.model_loading.liger import cross_entropy as ce_mod
 from halo.model_loading.liger.cross_entropy import (
     _TORCH_FOR_CAUSAL_LM_LOSS,
+    configure_model_deferred_ce,
     deferred_for_causal_lm_loss,
     patch_loss_utils_cross_entropy,
 )
@@ -39,6 +41,27 @@ def test_patch_routes_for_causal_lm_and_mapping_idempotently(patched_loss_utils)
 
     patch_loss_utils_cross_entropy()
     assert kernel_warmups._warmups.count(ce_mod._warm_deferred_cross_entropy) == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_memory_plan_refusal_is_model_local_and_reversible(patched_loss_utils, explicit):
+    class TinyLM(torch.nn.Module):
+        loss_type = "ForCausalLM"
+        loss_function = PreTrainedModel.loss_function
+
+    denied, admitted = TinyLM(), TinyLM()
+    if explicit:
+        denied.loss_function = deferred_for_causal_lm_loss
+    configure_model_deferred_ce(denied, enabled=False)
+    configure_model_deferred_ce(admitted, enabled=True)
+    configure_model_deferred_ce(denied, enabled=False)
+    assert denied.loss_function is _TORCH_FOR_CAUSAL_LM_LOSS
+    assert admitted.loss_function is deferred_for_causal_lm_loss
+    assert loss_utils.LOSS_MAPPING["ForCausalLM"] is deferred_for_causal_lm_loss
+    assert loss_utils.nn.functional.cross_entropy is ce_mod.liger_cross_entropy
+    configure_model_deferred_ce(denied, enabled=True)
+    assert denied.loss_function is deferred_for_causal_lm_loss
+    assert hasattr(denied, "_loss_function") == explicit
 
 
 def test_falls_back_when_loss_utils_nn_is_overridden(patched_loss_utils):

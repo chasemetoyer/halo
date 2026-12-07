@@ -172,6 +172,21 @@ def _warm_deferred_cross_entropy(model: nn.Module) -> None:
     warm_deferred_cross_entropy_kernels(vocab_size, weight.device)
 
 
+def configure_model_deferred_ce(model, *, enabled: bool) -> None:
+    """Override only this causal LM's deferred loss. Stock still uses loss_utils' scoped Liger cross-entropy."""
+    if enabled:
+        if hasattr(model, "_halo_inherited_deferred_loss"):
+            if model.loss_function is _TORCH_FOR_CAUSAL_LM_LOSS:
+                if model._halo_inherited_deferred_loss:
+                    del model._loss_function  # Resume the Transformers loss mapping on this instance.
+                else:
+                    model.loss_function = deferred_for_causal_lm_loss
+            del model._halo_inherited_deferred_loss
+    elif model.loss_function is deferred_for_causal_lm_loss:
+        model._halo_inherited_deferred_loss = not hasattr(model, "_loss_function")
+        model.loss_function = _TORCH_FOR_CAUSAL_LM_LOSS
+
+
 def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy and causal-LM loss through Liger / deferred bf16 CE.
     Idempotent."""
