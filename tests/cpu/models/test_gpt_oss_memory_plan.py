@@ -29,3 +29,7 @@ def test_stock_selected_8k_batch_declines_all_optional_replay_retention():
     assert plan.logits_bytes == plan.gradient_logits_bytes == 26357006336
     assert not (plan.allow_attention_replay or plan.allow_projection_replay)
     assert not (plan.allow_expert_gemm_replay or plan.allow_expert_block_replay)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
