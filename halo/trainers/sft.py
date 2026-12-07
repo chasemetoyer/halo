@@ -16,7 +16,9 @@ from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.gpt_oss_projection_replay import install_gpt_oss_projection_replay
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.gpt_oss_memory_plan import plan_gpt_oss_memory
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -147,6 +149,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
+        self._gpt_oss_memory_plan = None
         if (
             self.args.world_size == 1
             and getattr(self.model.config, "model_type", None) == "gpt_oss"
@@ -157,7 +160,32 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 for m in self.model.modules()
             )
         ):
-            install_gpt_oss_projection_replay(self.model)
+            head_weight = getattr(self.model.get_output_embeddings(), "weight", None)
+            if (
+                stamped_sinks_policy(self.model) is SinksPolicy.LIVE
+                and head_weight is not None
+                and head_weight.is_cuda
+                and head_weight.dtype == torch.bfloat16
+                and self.args.max_length is not None
+            ):
+                self._gpt_oss_memory_plan = plan_gpt_oss_memory(
+                    microbatch_size=self.args.per_device_train_batch_size,
+                    sequence_length=self.args.max_length,
+                    vocab_size=head_weight.shape[0],
+                    device_bytes=torch.cuda.get_device_properties(head_weight.device).total_memory,
+                )
+                plan = self._gpt_oss_memory_plan
+                for module in self.model.modules():
+                    if hasattr(module, "_halo_attention_replay_enabled"):
+                        module._halo_attention_replay_enabled = plan.allow_attention_replay
+                    if hasattr(module, "_halo_expert_gemm_replay_enabled"):
+                        module._halo_expert_gemm_replay_enabled = plan.allow_expert_gemm_replay
+                        module._halo_expert_block_replay_enabled = plan.allow_expert_block_replay
+                logger.info("GPT-OSS training memory plan: %s", plan)
+            install_gpt_oss_projection_replay(
+                self.model,
+                enabled=self._gpt_oss_memory_plan is None or self._gpt_oss_memory_plan.allow_projection_replay,
+            )
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 

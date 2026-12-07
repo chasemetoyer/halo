@@ -127,12 +127,15 @@ def install_full_attention_replay(module):
     if getattr(original, "_halo_attention_replay", False):
         return
     module._halo_attention_capture_count = 0
+    module._halo_attention_replay_enabled = True
     module._halo_attention_replay_count = 0
     module._halo_attention_replay_bytes = 0
     patch_flex_dispatch()
 
     @functools.wraps(original)
     def forward(hidden_states, *args, **kwargs):
+        if not module._halo_attention_replay_enabled:
+            return original(hidden_states, *args, **kwargs)
         scope = active_recompute_scope()
         if (
             scope is None

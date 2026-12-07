@@ -31,6 +31,11 @@ def test_install_selects_only_base_layers_and_is_idempotent():
     assert attn.o_proj.base_layer._halo_projection_counts == [0, 0]
     assert not hasattr(attn.k_proj, "_halo_projection_counts")
     assert not hasattr(attn.q_proj.lora_A["default"], "_halo_projection_counts")
+    install_gpt_oss_projection_replay(attn, enabled=False)
+    assert not attn.q_proj.base_layer._halo_projection_replay_enabled
+    install_gpt_oss_projection_replay(attn)
+    assert attn.q_proj.base_layer._halo_projection_replay_enabled
+    assert attn.q_proj.base_layer.forward is forward
 
 
 if __name__ == "__main__":

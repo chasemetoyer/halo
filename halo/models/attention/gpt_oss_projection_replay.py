@@ -25,15 +25,23 @@ class ReplayedLinear(torch.autograd.Function):
         return dx.reshape(*grad.shape[:-1], weight.shape[1]), None, None
 
 
-def install_projection_replay(module):
+def install_projection_replay(module, *, enabled=True):
     """Wrap an ordinary Linear instance once, preserving stock execution outside its checkpoint."""
     original = module.forward
+    if hasattr(module, "_halo_projection_counts"):
+        module._halo_projection_replay_enabled = enabled
+        return
+    if not enabled:
+        return
     if getattr(original, "__func__", None) is not nn.Linear.forward:
         return
     module._halo_projection_counts = [0, 0]
+    module._halo_projection_replay_enabled = True
 
     @functools.wraps(original)
     def forward(input):
+        if not module._halo_projection_replay_enabled:
+            return original(input)
         scope = active_recompute_scope()
         if (
             scope is None
@@ -63,7 +71,7 @@ def install_projection_replay(module):
     module.forward = forward
 
 
-def install_gpt_oss_projection_replay(model):
+def install_gpt_oss_projection_replay(model, *, enabled=True):
     """Select only stock Q/K/V/O base Linears wrapped by PEFT on GPT-OSS attention."""
     for attention in model.modules():
         if not isinstance(attention, GptOssAttention):
@@ -71,4 +79,4 @@ def install_gpt_oss_projection_replay(model):
         for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
             projection = getattr(attention, name)
             if isinstance(projection, LoraLinear) and type(projection.base_layer) is nn.Linear:
-                install_projection_replay(projection.base_layer)
+                install_projection_replay(projection.base_layer, enabled=enabled)

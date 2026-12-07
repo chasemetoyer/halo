@@ -80,6 +80,9 @@ def _fits_gemm_replay_budget(output: torch.Tensor, fraction: float) -> bool:
 class EPExpertComputeMixin:
     """Expert compute, mixed into :class:`EPMoELayerBase`, whose construction builds the state annotated here."""
 
+    _halo_expert_gemm_replay_enabled = True
+    _halo_expert_block_replay_enabled = True
+
     ep_config: EPConfig
     ep_size: int
     experts_per_rank: int
@@ -325,6 +328,8 @@ class EPExpertComputeMixin:
         """This call's expert-block replay slot: the recompute's (None where its first pass made none), or a pending one
         the no-grad first pass fills. None off a reentrant checkpoint, under lowp, at ``ep_size > 1`` and where the
         family names no replayable projections."""
+        if not self._halo_expert_block_replay_enabled or not self._halo_expert_gemm_replay_enabled:
+            return None
         scope = active_recompute_scope()
         lowp = self._lowp is not None and self._lowp.enabled
         if scope is None or not scope.grad_enabled or lowp or self.ep_size != 1 or not tokens.is_cuda:
@@ -473,6 +478,8 @@ class EPExpertComputeMixin:
         replays it into the graph instead of running the GEMM again."""
         base = getattr(self, weight_attr)
         weight = base.to(out_dtype)
+        if not getattr(self, "_halo_expert_gemm_replay_enabled", True):
+            return self._grouped_mm(x, weight, offs=offs)
         scope = active_recompute_scope()
         lowp = self._lowp is not None and self._lowp.enabled
         if scope is None or not scope.grad_enabled or lowp:
