@@ -14,7 +14,6 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.liger.cross_entropy import configure_model_deferred_ce
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.gpt_oss_projection_replay import install_gpt_oss_projection_replay
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
@@ -176,8 +175,6 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                     device_bytes=torch.cuda.get_device_properties(head_weight.device).total_memory,
                 )
                 plan = self._gpt_oss_memory_plan
-                if self.args.use_liger_kernel:
-                    configure_model_deferred_ce(base_transformers_model(self.model), enabled=plan.allow_deferred_ce)
                 for module in self.model.modules():
                     if hasattr(module, "_halo_attention_replay_enabled"):
                         module._halo_attention_replay_enabled = plan.allow_attention_replay

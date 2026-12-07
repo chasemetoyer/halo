@@ -7,7 +7,6 @@ from dataclasses import dataclass
 class GptOssMemoryPlan:
     logits_bytes: int
     gradient_logits_bytes: int
-    allow_deferred_ce: bool
     allow_attention_replay: bool
     allow_projection_replay: bool
     allow_expert_gemm_replay: bool
@@ -21,8 +20,9 @@ def plan_gpt_oss_memory(
 
     One fifth of device capacity admits the validated 32K single-sample shape on H200 but not the 8K x 8
     allocation failure. This is an admission estimate, not a proof of fit. When the planes exceed the budget,
-    start with stock CE and no optional replay retention. Admitted replay still has its original eligibility
-    checks, including the expert allocator cutoff that tapers capture on long single-sample sequences.
+    use no optional replay retention. Deferred CE stays selected independently of these replay gates. Admitted replay
+    still has its original eligibility checks, including the expert allocator cutoff that tapers capture on long
+    single-sample sequences.
     """
     for size in (microbatch_size, sequence_length, vocab_size, device_bytes):
         if type(size) is not int or size <= 0:
@@ -32,7 +32,6 @@ def plan_gpt_oss_memory(
     return GptOssMemoryPlan(
         logits_bytes=plane_bytes,
         gradient_logits_bytes=plane_bytes,
-        allow_deferred_ce=admit,
         allow_attention_replay=admit,
         allow_projection_replay=admit,
         allow_expert_gemm_replay=admit,
