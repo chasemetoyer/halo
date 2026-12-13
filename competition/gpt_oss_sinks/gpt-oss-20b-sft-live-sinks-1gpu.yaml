@@ -1,7 +1,7 @@
 # gpt-oss-20b LoRA SFT on one Hopper GPU with live, frozen attention sinks: the stock path for a run that keeps the
 # sinks a rollout engine serves. Model keys and the measuring protocol follow the reference kit's
-# gpt-oss-20b-sft-par-ep1.yaml, the LoRA keys its gpt-oss-20b-dpo-lora-ep8.yaml. profile.py adds `dataset` (the kit's
-# fixed rows built for one GPU) and passes max_length, max_steps, output_dir and the profiler keys per launch.
+# gpt-oss-20b-sft-par-ep1.yaml, the LoRA keys its gpt-oss-20b-dpo-lora-ep8.yaml. run.sh embeds these keys, adds
+# `dataset` (the kit's rows built for one GPU) and passes max_length, max_steps and the batch per launch.
 model_name_or_path: unsloth/gpt-oss-20b-BF16
 model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
 # aux_loss is what auto resolves to for gpt_oss; the hub config's router_aux_loss_coef of 0.9 would dominate the loss.
