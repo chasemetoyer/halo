@@ -1,0 +1,135 @@
+base.tar.gz: OK
+head.tar.gz: OK
+run.sh: OK
+final_matrix.py: OK
+job.sh: OK
+base tree c8902ef40a424621106854588ef99676e122ba70 verified
+head tree 5989d8b25070ed120897e99495d0377db2bd89ed verified
+records sync to /out/20261213T184025Z-final-12
+2026-12-13T18:40:26Z
+Sun Dec 13 18:40:26 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.13             Driver Version: 595.112.13     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA H200                    On  |   00000000:59:00.0 Off |                    0 |
+| N/A   37C    P0             77W /  700W |       0MiB / 143771MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+3.12.3 (main, Mar  3 2026, 12:15:18) [GCC 13.3.0]
+torch 2.11.0+cu130 cuda 13.0 transformers 5.24.1 device NVIDIA H200
+Filesystem      Size  Used Avail Use% Mounted on
+overlay          28T  1.4T   27T   5% /
+               total        used        free      shared  buff/cache   available
+Mem:            1999          93         675           0        1242        1906
+Swap:              0           0           0
+192
+[final] 8192x1 warmup head: fits (180s)
+[final] 8192x1 warmup base: fits (66s)
+[final] 8192x1 timed base: fits (62s)
+[final] 8192x1 timed head: fits (60s)
+[final] 8192x1 timed head: fits (60s)
+[final] 8192x1 timed base: fits (61s)
+[final] 8192x1 timed base: fits (62s)
+[final] 8192x1 timed head: fits (60s)
+[final] 8192x8 warmup base: fits (140s)
+[final] 8192x8 warmup head: fits (94s)
+[final] 8192x8 timed head: fits (96s)
+[final] 8192x8 timed base: fits (97s)
+[final] 8192x8 timed base: fits (97s)
+[final] 8192x8 timed head: fits (94s)
+[final] 8192x8 timed head: fits (94s)
+[final] 8192x8 timed base: fits (97s)
+[final] 32768x2 warmup head: fits (182s)
+[final] 32768x2 warmup base: fits (119s)
+[final] 32768x2 timed base: fits (119s)
+[final] 32768x2 timed head: fits (118s)
+[final] 32768x2 timed head: fits (117s)
+[final] 32768x2 timed base: fits (118s)
+[final] 32768x2 timed base: fits (119s)
+[final] 32768x2 timed head: fits (116s)
+[final] 1024x32 warmup base: fits (100s)
+[final] 1024x32 warmup head: fits (70s)
+[final] 1024x32 timed head: fits (72s)
+[final] 1024x32 timed base: fits (73s)
+[final] 1024x32 timed base: fits (75s)
+[final] 1024x32 timed head: fits (70s)
+[final] 1024x32 timed head: fits (69s)
+[final] 1024x32 timed base: fits (73s)
+[final] 2048x1 warmup head: fits (86s)
+[final] 2048x1 warmup base: fits (59s)
+[final] 2048x1 timed base: fits (58s)
+[final] 2048x1 timed head: fits (60s)
+[final] 2048x1 timed head: fits (58s)
+[final] 2048x1 timed base: fits (58s)
+[final] 2048x1 timed base: fits (58s)
+[final] 2048x1 timed head: fits (60s)
+[final] 2048x32 warmup base: fits (112s)
+[final] 2048x32 warmup head: fits (88s)
+[final] 2048x32 timed head: fits (88s)
+[final] 2048x32 timed base: fits (91s)
+[final] 2048x32 timed base: fits (91s)
+[final] 2048x32 timed head: fits (91s)
+[final] 2048x32 timed head: fits (89s)
+[final] 2048x32 timed base: fits (93s)
+[final] 4096x1 warmup head: fits (96s)
+[final] 4096x1 warmup base: fits (60s)
+[final] 4096x1 timed base: fits (61s)
+[final] 4096x1 timed head: fits (59s)
+[final] 4096x1 timed head: fits (58s)
+[final] 4096x1 timed base: fits (59s)
+[final] 4096x1 timed base: fits (59s)
+[final] 4096x1 timed head: fits (58s)
+[final] 4096x16 warmup base: fits (158s)
+[final] 4096x16 warmup head: fits (90s)
+[final] 4096x16 timed head: fits (95s)
+[final] 4096x16 timed base: fits (97s)
+[final] 4096x16 timed base: fits (93s)
+[final] 4096x16 timed head: fits (90s)
+[final] 4096x16 timed head: fits (89s)
+[final] 4096x16 timed base: fits (92s)
+[final] 16384x1 warmup head: fits (218s)
+[final] 16384x1 warmup base: fits (70s)
+[final] 16384x1 timed base: fits (69s)
+[final] 16384x1 timed head: fits (66s)
+[final] 16384x1 timed head: fits (68s)
+[final] 16384x1 timed base: fits (70s)
+[final] 16384x1 timed base: fits (69s)
+[final] 16384x1 timed head: fits (66s)
+[final] 16384x4 warmup base: fits (226s)
+[final] 16384x4 warmup head: fits (103s)
+[final] 16384x4 timed head: fits (102s)
+[final] 16384x4 timed base: fits (104s)
+[final] 16384x4 timed base: fits (104s)
+[final] 16384x4 timed head: fits (101s)
+[final] 16384x4 timed head: fits (101s)
+[final] 16384x4 timed base: fits (104s)
+[final] 32768x1 warmup head: fits (102s)
+[final] 32768x1 warmup base: fits (90s)
+[final] 32768x1 timed base: fits (89s)
+[final] 32768x1 timed head: fits (84s)
+[final] 32768x1 timed head: fits (85s)
+[final] 32768x1 timed base: fits (89s)
+[final] 32768x1 timed base: fits (88s)
+[final] 32768x1 timed head: fits (83s)
+[final] 1024x1 warmup base: fits (70s)
+[final] 1024x1 warmup head: fits (60s)
+[final] 1024x1 timed head: fits (58s)
+[final] 1024x1 timed base: fits (59s)
+[final] 1024x1 timed base: fits (60s)
+[final] 1024x1 timed head: fits (59s)
+[final] 1024x1 timed head: fits (58s)
+[final] 1024x1 timed base: fits (59s)
+a3337d3ad9f9dcab9a272514cd25305a07aaf7f124687df0296080891c37f547  /out/20261213T184025Z-final-12/final-12/final.json
+driver exit 0; records in /out/20261213T184025Z-final-12

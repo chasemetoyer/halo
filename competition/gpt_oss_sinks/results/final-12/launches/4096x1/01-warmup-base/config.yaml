@@ -1,0 +1,46 @@
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
+moe_balancing: aux_loss
+model_init_kwargs:
+  output_router_logits: true
+  router_aux_loss_coef: 0.001
+reset_sinks: false
+attn_implementation: flex_attention
+use_liger_kernel: true
+chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
+force_chat_template: true
+assistant_message_template: <|start|>assistant<|channel|>final<|message|>
+use_grouped_gemm: true
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+packing: false
+padding_free: false
+learning_rate: 1.0e-05
+train_on_completions_only: true
+remove_unused_columns: false
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: 10
+train_sampling_strategy: sequential
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true
+dataset: "/tmp/halo-data/ref/data/gpt-oss-20b-sft-live-sinks-1gpu/s4096/halo"

@@ -1,0 +1,139 @@
+{
+ "num_steps": 10,
+ "measured_from_step": 6,
+ "step_times_s": [
+  23.470044903995586,
+  2.3679205950029427,
+  2.389217356001609,
+  2.386930687003769,
+  2.3978570210019825,
+  2.3966376279859105,
+  2.3969355290028034,
+  2.3952198560000397,
+  2.3982662329945015,
+  2.3920078800001647
+ ],
+ "losses": [
+  1.020050287246704,
+  1.0675342082977295,
+  1.070013165473938,
+  1.0156244039535522,
+  1.0324138402938843,
+  1.0270835161209106,
+  1.0208016633987427,
+  0.9317747354507446,
+  1.0294132232666016,
+  0.9467920660972595
+ ],
+ "grad_norms": [
+  7.2313923835754395,
+  7.805607795715332,
+  2.2772865295410156,
+  1.839658260345459,
+  1.556548833847046,
+  1.263991355895996,
+  1.2412217855453491,
+  0.8862112164497375,
+  0.8362226486206055,
+  0.6739547252655029
+ ],
+ "tokens_per_step_list": [
+  32768,
+  32768,
+  32768,
+  32768,
+  32768,
+  32768,
+  32768,
+  32768,
+  32768,
+  32768
+ ],
+ "samples_per_step_list": [
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1,
+  1
+ ],
+ "steady_wall_s": 11.97906712598342,
+ "steady_tokens": 163840,
+ "steady_samples": 5,
+ "cluster_tokens_per_second": 13677.191911264925,
+ "tokens_per_second_per_gpu": 13677.191911264925,
+ "cluster_samples_per_second": 0.4173947726826454,
+ "samples_per_second_per_gpu": 0.4173947726826454,
+ "peak_mem_allocated_gib": 104.40596151351929,
+ "peak_mem_reserved_gib": 109.4765625,
+ "time_to_first_step_s": 53.68877172470093,
+ "world_size": 1,
+ "data_parallel_size": 1,
+ "batch_digests": {
+  "0": [
+   "c2eaea89330d2960",
+   "93394be18a29d7e1",
+   "53d36340ff06e52c",
+   "539a5b79f76812cc",
+   "82d208c6b1f29f12",
+   "e62bfd67108d7924",
+   "1fae0a5764d17b2f",
+   "afe3c40079b4e9d9",
+   "0da9d2620c6d71c4",
+   "3c945c203c3daeb3"
+  ]
+ },
+ "layout_digests": {
+  "0": [
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44",
+   "f58e78e1e86dbd44"
+  ]
+ },
+ "signals": {},
+ "order_verification": {
+  "canonical_rows_by_rank": {
+   "0": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ]
+  },
+  "expected": "every micro-batch row is a canonical row (-1 marks a miss), in the base's order"
+ },
+ "data_verification": {
+  "rows_checked": 10,
+  "rows_missing": 0,
+  "label_mismatches": 0,
+  "first_label_mismatches": [],
+  "result": "exact match"
+ },
+ "halo_commit": "e5a4e6b136d56f1819a6e2896a499607460d5f01",
+ "versions": {
+  "torch": "2.11.0+cu130",
+  "cuda": "13.0",
+  "transformers": "5.24.1",
+  "ngc_pytorch": "26.03"
+ },
+ "gpu_name": "NVIDIA H200",
+ "script": "scripts/training/sft.py",
+ "config_sha256": "a1c8c86d2e4954595fb75488a51eb60def1f992848b42297a750127b287e8add"
+}

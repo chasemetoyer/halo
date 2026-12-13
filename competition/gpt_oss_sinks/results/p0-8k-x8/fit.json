@@ -1,0 +1,105 @@
+{
+  "fixture": {
+    "rows": 320,
+    "sha256": "e09358a4e458412237e231c16433bcf23e2ca34a7d2d7a9cc8c78d59e5c5cdca",
+    "prefix_sha256": "3ebe61559cb1de52f90e4ca79ef0661d3bf2e7cb057f07fa0bf0ce4e48c5b01a"
+  },
+  "gpu": {
+    "uuid": "GPU-09dc76fa-1be8-7f79-d685-3dcb711155d1",
+    "name": "NVIDIA H200",
+    "total_mib": 143771,
+    "used_mib": 4,
+    "free_mib": 143155
+  },
+  "host": {
+    "free_disk_gb": 29306,
+    "available_ram_gb": 1995
+  },
+  "halo": {
+    "stock": "/tmp/halo-trees/stock/halo/__init__.py",
+    "combo4": "/tmp/halo-trees/combo4/halo/__init__.py"
+  },
+  "status": "combo4_oom_at_stock_batch",
+  "stock_selected_batch": 8,
+  "matched": {
+    "stock": {
+      "phase": "matched",
+      "side": "stock",
+      "batch": 8,
+      "gpu_before": {
+        "uuid": "GPU-09dc76fa-1be8-7f79-d685-3dcb711155d1",
+        "name": "NVIDIA H200",
+        "total_mib": 143771,
+        "used_mib": 4,
+        "free_mib": 143155
+      },
+      "command": [
+        "/usr/bin/python",
+        "scripts/benchmarks/reference/recording.py",
+        "scripts/training/sft.py",
+        "/tmp/halo-out/p0/recipe.yaml",
+        "--max_length=8192",
+        "--max_steps=10",
+        "--per_device_train_batch_size=8",
+        "--auto_find_batch_size=false",
+        "--output_dir=/tmp/halo-out/p0/matched/stock-b8/trainer"
+      ],
+      "completed_updates_in_log": 10,
+      "log": "/tmp/halo-out/p0/matched/stock-b8/launch.log",
+      "outcome": "fits",
+      "recording": "/tmp/halo-out/p0/matched/stock-b8/recording.json",
+      "peak_allocated_gib": 122.19007539749146,
+      "peak_reserved_gib": 132.94140625,
+      "median_warmed_step_s": 4.024023960009799,
+      "nonpadding_tokens_per_second": 16296.09566755446,
+      "time_to_first_step_s": 36.09793496131897,
+      "compiles_by_step": {
+        "1": [
+          "create_block_mask [0/0]",
+          "create_block_mask [0/1]",
+          "flex_attention [1/0]",
+          "flex_attention [1/1]",
+          "flex_attention [1/2]",
+          "flex_attention [1/3]"
+        ]
+      },
+      "compiling_read_steps": [],
+      "slow_steps": [
+        1
+      ],
+      "slow_read_steps": [],
+      "exit_code": 0,
+      "seconds": 75.517
+    },
+    "combo4": {
+      "phase": "matched",
+      "side": "combo4",
+      "batch": 8,
+      "gpu_before": {
+        "uuid": "GPU-09dc76fa-1be8-7f79-d685-3dcb711155d1",
+        "name": "NVIDIA H200",
+        "total_mib": 143771,
+        "used_mib": 4,
+        "free_mib": 143155
+      },
+      "command": [
+        "/usr/bin/python",
+        "scripts/benchmarks/reference/recording.py",
+        "scripts/training/sft.py",
+        "/tmp/halo-out/p0/recipe.yaml",
+        "--max_length=8192",
+        "--max_steps=10",
+        "--per_device_train_batch_size=8",
+        "--auto_find_batch_size=false",
+        "--output_dir=/tmp/halo-out/p0/matched/combo4-b8/trainer"
+      ],
+      "completed_updates_in_log": 0,
+      "log": "/tmp/halo-out/p0/matched/combo4-b8/launch.log",
+      "outcome": "gpu_oom",
+      "allocator_error": "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 24.55 GiB. GPU 0 has a total capacity of 139.80 GiB of which 13.32 GiB is free. Including non-PyTorch memory, this process has 126.48 GiB memory in use. Of the allocated memory 122.01 GiB is allocated by PyTorch, and 3.80 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+      "exit_code": 1,
+      "seconds": 41.318
+    }
+  },
+  "combo4_supplementary_largest_tested_fit": 6
+}
